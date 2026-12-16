@@ -779,7 +779,7 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
    struct dzn_physical_device *pdev =
       container_of(device->vk.physical, struct dzn_physical_device, vk);
    const VkPipelineViewportStateCreateInfo *vp_info =
-      info->pRasterizationState->rasterizerDiscardEnable ?
+      dzn_graphics_pipeline_static_discard(pipeline, info->pRasterizationState) ?
       NULL : info->pViewportState;
    struct {
       const VkPipelineShaderStageCreateInfo *info;
@@ -813,8 +813,8 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
 
       if (stage == MESA_SHADER_FRAGMENT &&
           info->pRasterizationState &&
-          (info->pRasterizationState->rasterizerDiscardEnable ||
-           info->pRasterizationState->cullMode == VK_CULL_MODE_FRONT_AND_BACK)) {
+          (dzn_graphics_pipeline_static_discard(pipeline, info->pRasterizationState) ||
+           dzn_graphics_pipeline_static_cull_all(pipeline, info->pRasterizationState))) {
          /* Disable rasterization (AKA leave fragment shader NULL) when
           * front+back culling or discard is set.
           */
@@ -863,7 +863,7 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
    }
 
    bool force_sample_rate_shading =
-      !info->pRasterizationState->rasterizerDiscardEnable &&
+      !dzn_graphics_pipeline_static_discard(pipeline, info->pRasterizationState) &&
       info->pMultisampleState &&
       info->pMultisampleState->sampleShadingEnable;
 
@@ -1253,8 +1253,9 @@ to_prim_topology_type(VkPrimitiveTopology in)
    }
 }
 
-static D3D12_PRIMITIVE_TOPOLOGY
-to_prim_topology(VkPrimitiveTopology in, unsigned patch_control_points, bool support_triangle_fan)
+D3D12_PRIMITIVE_TOPOLOGY
+dzn_translate_prim_topology(VkPrimitiveTopology in, unsigned patch_control_points,
+                            bool support_triangle_fan)
 {
    switch (in) {
    case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: return D3D_PRIMITIVE_TOPOLOGY_POINTLIST;
@@ -1273,6 +1274,72 @@ to_prim_topology(VkPrimitiveTopology in, unsigned patch_control_points, bool sup
       assert(patch_control_points);
       return (D3D12_PRIMITIVE_TOPOLOGY)(D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + patch_control_points - 1);
    default: UNREACHABLE("Invalid primitive topology");
+   }
+}
+
+/* The dzn_dynamic_state bit of an extended dynamic state, 0 for another. */
+static uint32_t
+dzn_extended_dynamic_state_bit(VkDynamicState state)
+{
+   switch (state) {
+   case VK_DYNAMIC_STATE_CULL_MODE: return DZN_DYN_CULL_MODE;
+   case VK_DYNAMIC_STATE_FRONT_FACE: return DZN_DYN_FRONT_FACE;
+   case VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY: return DZN_DYN_TOPOLOGY;
+   case VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT: return DZN_DYN_VIEWPORT_COUNT;
+   case VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT: return DZN_DYN_SCISSOR_COUNT;
+   case VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE: return DZN_DYN_VERTEX_STRIDE;
+   case VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE: return DZN_DYN_DEPTH_TEST;
+   case VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE: return DZN_DYN_DEPTH_WRITE;
+   case VK_DYNAMIC_STATE_DEPTH_COMPARE_OP: return DZN_DYN_DEPTH_COMPARE;
+   case VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE: return DZN_DYN_DEPTH_BOUNDS_TEST;
+   case VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE: return DZN_DYN_STENCIL_TEST;
+   case VK_DYNAMIC_STATE_STENCIL_OP: return DZN_DYN_STENCIL_OP;
+   case VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE: return DZN_DYN_DEPTH_BIAS_ENABLE;
+   case VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE: return DZN_DYN_RASTERIZER_DISCARD;
+   case VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE: return DZN_DYN_PRIMITIVE_RESTART;
+   default: return 0;
+   }
+}
+
+/* The create info's values of the states a variant rebuilds. */
+static void
+dzn_graphics_pipeline_record_eds_statics(struct dzn_graphics_pipeline *pipeline,
+                                         const VkGraphicsPipelineCreateInfo *in)
+{
+   const VkPipelineRasterizationStateCreateInfo *rast = in->pRasterizationState;
+   const VkPipelineDepthStencilStateCreateInfo *zsa = in->pDepthStencilState;
+   const VkPipelineInputAssemblyStateCreateInfo *ia = in->pInputAssemblyState;
+   struct dzn_extended_dynamic_state *s = &pipeline->eds.statics;
+
+   const VkPipelineRenderingCreateInfo *ri = vk_get_pipeline_rendering_create_info(in);
+   pipeline->eds.has_depth = ri && ri->depthAttachmentFormat != VK_FORMAT_UNDEFINED;
+   pipeline->eds.has_stencil = ri && ri->stencilAttachmentFormat != VK_FORMAT_UNDEFINED;
+
+   if (rast) {
+      s->cull_mode = rast->cullMode;
+      s->front_face = rast->frontFace;
+      s->depth_bias = rast->depthBiasEnable;
+      s->rasterizer_discard = rast->rasterizerDiscardEnable;
+      pipeline->eds.depth_bias_constant = rast->depthBiasConstantFactor;
+      pipeline->eds.depth_bias_slope = rast->depthBiasSlopeFactor;
+      pipeline->eds.depth_bias_clamp = rast->depthBiasClamp;
+   }
+   if (ia)
+      s->primitive_restart = ia->primitiveRestartEnable;
+   if (zsa) {
+      s->depth_test = zsa->depthTestEnable;
+      s->depth_write = zsa->depthWriteEnable;
+      s->depth_compare = zsa->depthCompareOp;
+      s->depth_bounds_test = zsa->depthBoundsTestEnable;
+      s->stencil_test = zsa->stencilTestEnable;
+      s->front[0] = zsa->front.failOp;
+      s->front[1] = zsa->front.passOp;
+      s->front[2] = zsa->front.depthFailOp;
+      s->front[3] = zsa->front.compareOp;
+      s->back[0] = zsa->back.failOp;
+      s->back[1] = zsa->back.passOp;
+      s->back[2] = zsa->back.depthFailOp;
+      s->back[3] = zsa->back.compareOp;
    }
 }
 
@@ -1301,11 +1368,13 @@ dzn_graphics_pipeline_translate_ia(struct dzn_device *device,
    d3d12_gfx_pipeline_state_stream_new_desc(out, PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE, prim_top_type);
    *prim_top_type = to_prim_topology_type(in_ia->topology);
    pipeline->ia.triangle_fan = in_ia->topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN && !pdev->options15.TriangleFanSupported;
+   pipeline->ia.patch_control_points = in_tes ? in_tes->patchControlPoints : 0;
    pipeline->ia.topology =
-      to_prim_topology(in_ia->topology, in_tes ? in_tes->patchControlPoints : 0,
-                       pdev->options15.TriangleFanSupported);
+      dzn_translate_prim_topology(in_ia->topology, pipeline->ia.patch_control_points,
+                                  pdev->options15.TriangleFanSupported);
 
-   if (in_ia->primitiveRestartEnable) {
+   if (in_ia->primitiveRestartEnable ||
+       (pipeline->eds.mask & DZN_DYN_PRIMITIVE_RESTART)) {
       d3d12_gfx_pipeline_state_stream_new_desc(out, IB_STRIP_CUT_VALUE, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE, ib_strip_cut);
       pipeline->templates.desc_offsets.ib_strip_cut =
          (uintptr_t)ib_strip_cut - (uintptr_t)out->pPipelineStateSubobjectStream;
@@ -1363,9 +1432,9 @@ dzn_graphics_pipeline_translate_rast(struct dzn_device *device,
    const VkPipelineRasterizationStateCreateInfo *in_rast =
       in->pRasterizationState;
    const VkPipelineViewportStateCreateInfo *in_vp =
-      in_rast->rasterizerDiscardEnable ? NULL : in->pViewportState;
+      dzn_graphics_pipeline_static_discard(pipeline, in_rast) ? NULL : in->pViewportState;
    const VkPipelineMultisampleStateCreateInfo *in_ms =
-      in_rast->rasterizerDiscardEnable ? NULL : in->pMultisampleState;
+      dzn_graphics_pipeline_static_discard(pipeline, in_rast) ? NULL : in->pMultisampleState;
 
    if (in_vp) {
       pipeline->vp.count = in_vp->viewportCount;
@@ -1440,7 +1509,7 @@ dzn_graphics_pipeline_translate_ms(struct dzn_graphics_pipeline *pipeline,
    const VkPipelineRasterizationStateCreateInfo *in_rast =
       in->pRasterizationState;
    const VkPipelineMultisampleStateCreateInfo *in_ms =
-      in_rast->rasterizerDiscardEnable ? NULL : in->pMultisampleState;
+      dzn_graphics_pipeline_static_discard(pipeline, in_rast) ? NULL : in->pMultisampleState;
 
    if (!in_ms)
       return;
@@ -1565,10 +1634,10 @@ dzn_graphics_pipeline_translate_zsa(struct dzn_device *device,
    const VkPipelineRasterizationStateCreateInfo *in_rast =
       in->pRasterizationState;
    const VkPipelineDepthStencilStateCreateInfo *in_zsa =
-      in_rast->rasterizerDiscardEnable ? NULL : in->pDepthStencilState;
+      dzn_graphics_pipeline_static_discard(pipeline, in_rast) ? NULL : in->pDepthStencilState;
 
    if (!in_zsa ||
-       in_rast->cullMode == VK_CULL_MODE_FRONT_AND_BACK) {
+       dzn_graphics_pipeline_static_cull_all(pipeline, in_rast)) {
       /* Ensure depth is disabled if the rasterizer should be disabled / everything culled */
       if (pdev->options14.IndependentFrontAndBackStencilRefMaskSupported) {
          d3d12_gfx_pipeline_state_stream_new_desc(out, DEPTH_STENCIL2, D3D12_DEPTH_STENCIL_DESC2, stream_desc);
@@ -1608,7 +1677,10 @@ dzn_graphics_pipeline_translate_zsa(struct dzn_device *device,
       pipeline->zsa.depth_bounds.max = in_zsa->maxDepthBounds;
    }
    desc.StencilEnable = has_stencil && in_zsa->stencilTestEnable;
-   if (desc.StencilEnable) {
+   const uint32_t stencil_dynamic =
+      DZN_DYN_STENCIL_TEST | DZN_DYN_STENCIL_OP | DZN_DYN_CULL_MODE |
+      DZN_DYN_DEPTH_TEST | DZN_DYN_DEPTH_COMPARE;
+   if (desc.StencilEnable || (has_stencil && (pipeline->eds.mask & stencil_dynamic))) {
       desc.FrontFace.StencilFailOp = translate_stencil_op(in_zsa->front.failOp);
       desc.FrontFace.StencilDepthFailOp = translate_stencil_op(in_zsa->front.depthFailOp);
       desc.FrontFace.StencilPassOp = translate_stencil_op(in_zsa->front.passOp);
@@ -1621,6 +1693,22 @@ dzn_graphics_pipeline_translate_zsa(struct dzn_device *device,
       pipeline->zsa.stencil_test.enable = true;
 
       translate_stencil_test(pipeline, &desc, in);
+      if (pipeline->eds.mask & stencil_dynamic) {
+         if (!pipeline->zsa.stencil_test.dynamic_compare_mask) {
+            pipeline->zsa.stencil_test.front.compare_mask = in_zsa->front.compareMask;
+            pipeline->zsa.stencil_test.back.compare_mask = in_zsa->back.compareMask;
+         }
+         if (!pipeline->zsa.stencil_test.dynamic_write_mask) {
+            pipeline->zsa.stencil_test.front.write_mask = in_zsa->front.writeMask;
+            pipeline->zsa.stencil_test.back.write_mask = in_zsa->back.writeMask;
+         }
+         pipeline->zsa.stencil_test.front.uses_ref = true;
+         pipeline->zsa.stencil_test.back.uses_ref = true;
+         desc.FrontFace.StencilReadMask = pipeline->zsa.stencil_test.front.compare_mask;
+         desc.BackFace.StencilReadMask = pipeline->zsa.stencil_test.back.compare_mask;
+         desc.FrontFace.StencilWriteMask = pipeline->zsa.stencil_test.front.write_mask;
+         desc.BackFace.StencilWriteMask = pipeline->zsa.stencil_test.back.write_mask;
+      }
    }
 
    if (pdev->options14.IndependentFrontAndBackStencilRefMaskSupported) {
@@ -1737,9 +1825,9 @@ dzn_graphics_pipeline_translate_blend(struct dzn_graphics_pipeline *pipeline,
    const VkPipelineRasterizationStateCreateInfo *in_rast =
       in->pRasterizationState;
    const VkPipelineColorBlendStateCreateInfo *in_blend =
-      in_rast->rasterizerDiscardEnable ? NULL : in->pColorBlendState;
+      dzn_graphics_pipeline_static_discard(pipeline, in_rast) ? NULL : in->pColorBlendState;
    const VkPipelineMultisampleStateCreateInfo *in_ms =
-      in_rast->rasterizerDiscardEnable ? NULL : in->pMultisampleState;
+      dzn_graphics_pipeline_static_discard(pipeline, in_rast) ? NULL : in->pMultisampleState;
 
    if (!in_blend || !in_ms)
       return;
@@ -1962,7 +2050,23 @@ dzn_graphics_pipeline_create(struct dzn_device *device,
    *flags = D3D12_PIPELINE_STATE_FLAG_NONE;
 
    if (pCreateInfo->pDynamicState) {
+      for (uint32_t i = 0; i < pCreateInfo->pDynamicState->dynamicStateCount; i++)
+         pipeline->eds.mask |=
+            dzn_extended_dynamic_state_bit(pCreateInfo->pDynamicState->pDynamicStates[i]);
+      if (pipeline->eds.mask & DZN_DYN_VIEWPORT_COUNT)
+         pipeline->vp.dynamic = true;
+      if (pipeline->eds.mask & DZN_DYN_SCISSOR_COUNT)
+         pipeline->scissor.dynamic = true;
+      if (pipeline->eds.mask & DZN_DYN_PSO_STATES) {
+         ret = dzn_graphics_pipeline_prepare_for_variants(device, pipeline);
+         if (ret)
+            goto out;
+      }
+      dzn_graphics_pipeline_record_eds_statics(pipeline, pCreateInfo);
+
       for (uint32_t i = 0; i < pCreateInfo->pDynamicState->dynamicStateCount; i++) {
+         if (dzn_extended_dynamic_state_bit(pCreateInfo->pDynamicState->pDynamicStates[i]))
+            continue;
          switch (pCreateInfo->pDynamicState->pDynamicStates[i]) {
          case VK_DYNAMIC_STATE_VIEWPORT:
             pipeline->vp.dynamic = true;
@@ -1993,7 +2097,8 @@ dzn_graphics_pipeline_create(struct dzn_device *device,
             break;
          case VK_DYNAMIC_STATE_DEPTH_BIAS:
             if (pCreateInfo->pRasterizationState &&
-                pCreateInfo->pRasterizationState->depthBiasEnable) {
+                (pCreateInfo->pRasterizationState->depthBiasEnable ||
+                 (pipeline->eds.mask & DZN_DYN_DEPTH_BIAS_ENABLE))) {
                pipeline->zsa.dynamic_depth_bias = true;
                if (pdev->options16.DynamicDepthBiasSupported) {
                   *flags |= D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS;
@@ -2109,6 +2214,11 @@ dzn_graphics_pipeline_create(struct dzn_device *device,
                                                pCreateInfo);
    if (ret != VK_SUCCESS)
       goto out;
+
+   if (pipeline->templates.shaders[MESA_SHADER_FRAGMENT].bc)
+      pipeline->eds.ps_offset =
+         (uintptr_t)pipeline->templates.shaders[MESA_SHADER_FRAGMENT].bc -
+         (uintptr_t)pipeline->templates.stream_buf;
 
    /* If we have no position output from a pre-rasterizer stage, we need to make sure that
     * depth is disabled, to fully disable the rasterizer. We can only know this after compiling
@@ -2250,6 +2360,161 @@ update_stencil_state(struct dzn_physical_device *pdev,
    }
 }
 
+/* The key's extended dynamic states the pipeline takes from the command buffer;
+ * the others are left zero. */
+static void
+mask_key_for_eds(const struct dzn_graphics_pipeline *pipeline,
+                 const struct dzn_graphics_pipeline_variant_key *key,
+                 struct dzn_graphics_pipeline_variant_key *masked_key)
+{
+   uint32_t m = pipeline->eds.mask;
+   const struct dzn_extended_dynamic_state *k = &key->eds;
+   struct dzn_extended_dynamic_state *out = &masked_key->eds;
+   if (m & DZN_DYN_CULL_MODE) out->cull_mode = k->cull_mode;
+   if (m & DZN_DYN_FRONT_FACE) out->front_face = k->front_face;
+   if (m & DZN_DYN_DEPTH_TEST) out->depth_test = k->depth_test;
+   if (m & DZN_DYN_DEPTH_WRITE) out->depth_write = k->depth_write;
+   if (m & DZN_DYN_DEPTH_COMPARE) out->depth_compare = k->depth_compare;
+   if (m & DZN_DYN_DEPTH_BOUNDS_TEST) out->depth_bounds_test = k->depth_bounds_test;
+   if (m & DZN_DYN_STENCIL_TEST) out->stencil_test = k->stencil_test;
+   if (m & DZN_DYN_STENCIL_OP) {
+      memcpy(out->front, k->front, sizeof(out->front));
+      memcpy(out->back, k->back, sizeof(out->back));
+   }
+   if (m & DZN_DYN_DEPTH_BIAS_ENABLE) out->depth_bias = k->depth_bias;
+   if (m & DZN_DYN_RASTERIZER_DISCARD) out->rasterizer_discard = k->rasterizer_discard;
+   if (m & DZN_DYN_PRIMITIVE_RESTART) {
+      out->primitive_restart = k->primitive_restart;
+      masked_key->ib_strip_cut = k->primitive_restart ?
+         key->ib_strip_cut : D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+   }
+}
+
+/* A rasterizer description's depth bias, by the description's type. */
+static void
+set_rast_depth_bias(struct dzn_physical_device *pdev, void *rast,
+                    float constant, float slope, float clamp)
+{
+   if (pdev->options19.NarrowQuadrilateralLinesSupported) {
+      D3D12_RASTERIZER_DESC2 *desc = rast;
+      desc->DepthBias = constant;
+      desc->SlopeScaledDepthBias = slope;
+      desc->DepthBiasClamp = clamp;
+   } else if (pdev->options16.DynamicDepthBiasSupported) {
+      D3D12_RASTERIZER_DESC1 *desc = rast;
+      desc->DepthBias = constant;
+      desc->SlopeScaledDepthBias = slope;
+      desc->DepthBiasClamp = clamp;
+   } else {
+      D3D12_RASTERIZER_DESC *desc = rast;
+      desc->DepthBias = translate_depth_bias(constant);
+      desc->SlopeScaledDepthBias = slope;
+      desc->DepthBiasClamp = clamp;
+   }
+}
+
+/* The rasterizer and depth/stencil of a variant, from its extended dynamic
+ * states where the pipeline takes them from the command buffer and from the
+ * create info elsewhere. Rasterization is off under discard or front-and-back
+ * culling: no fragment shader, no depth or stencil test, as a pipeline made
+ * with those static. */
+static void
+update_eds_state(struct dzn_physical_device *pdev,
+                 struct dzn_graphics_pipeline *pipeline,
+                 uintptr_t *stream_buf,
+                 const struct dzn_graphics_pipeline_variant_key *masked_key)
+{
+   uint32_t m = pipeline->eds.mask;
+   if (!(m & DZN_DYN_PSO_STATES))
+      return;
+   const struct dzn_extended_dynamic_state *s = &pipeline->eds.statics;
+   const struct dzn_extended_dynamic_state *k = &masked_key->eds;
+#define EFF(bit, field) ((m & (bit)) ? k->field : s->field)
+   VkCullModeFlags cull = EFF(DZN_DYN_CULL_MODE, cull_mode);
+   bool ccw = EFF(DZN_DYN_FRONT_FACE, front_face) == VK_FRONT_FACE_COUNTER_CLOCKWISE;
+   bool depth_test = EFF(DZN_DYN_DEPTH_TEST, depth_test);
+   bool depth_write = EFF(DZN_DYN_DEPTH_WRITE, depth_write);
+   VkCompareOp depth_compare = EFF(DZN_DYN_DEPTH_COMPARE, depth_compare);
+   bool bounds = EFF(DZN_DYN_DEPTH_BOUNDS_TEST, depth_bounds_test);
+   bool stencil = EFF(DZN_DYN_STENCIL_TEST, stencil_test);
+   bool bias = EFF(DZN_DYN_DEPTH_BIAS_ENABLE, depth_bias);
+   bool discard = EFF(DZN_DYN_RASTERIZER_DISCARD, rasterizer_discard);
+   const uint8_t *front = (m & DZN_DYN_STENCIL_OP) ? k->front : s->front;
+   const uint8_t *back = (m & DZN_DYN_STENCIL_OP) ? k->back : s->back;
+#undef EFF
+   bool raster_off = discard || cull == VK_CULL_MODE_FRONT_AND_BACK;
+
+   D3D12_RASTERIZER_DESC *rast = dzn_graphics_pipeline_get_desc(pipeline, stream_buf, rast);
+   if (rast) {
+      /* FillMode, CullMode and FrontCounterClockwise lead all three descriptions. */
+      rast->CullMode = translate_cull_mode(cull);
+      rast->FrontCounterClockwise = ccw;
+      if ((m & DZN_DYN_DEPTH_BIAS_ENABLE) && !bias)
+         set_rast_depth_bias(pdev, rast, 0.0f, 0.0f, 0.0f);
+      else if ((m & DZN_DYN_DEPTH_BIAS_ENABLE) && !pipeline->zsa.dynamic_depth_bias)
+         set_rast_depth_bias(pdev, rast, pipeline->eds.depth_bias_constant,
+                             pipeline->eds.depth_bias_slope, pipeline->eds.depth_bias_clamp);
+   }
+
+   D3D12_DEPTH_STENCIL_DESC2 ds = { 0 };
+   bool has_depth = pipeline->eds.has_depth, has_stencil = pipeline->eds.has_stencil;
+   ds.DepthEnable = !raster_off && has_depth && (depth_test || bounds);
+   if (ds.DepthEnable) {
+      ds.DepthWriteMask = depth_test && depth_write ?
+         D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+      ds.DepthFunc = depth_test ?
+         dzn_translate_compare_op(depth_compare) : D3D12_COMPARISON_FUNC_ALWAYS;
+   }
+   ds.DepthBoundsTestEnable = !raster_off && has_depth && bounds;
+   ds.StencilEnable = !raster_off && has_stencil && stencil;
+   ds.FrontFace.StencilFailOp = translate_stencil_op(front[0]);
+   ds.FrontFace.StencilPassOp = translate_stencil_op(front[1]);
+   ds.FrontFace.StencilDepthFailOp = translate_stencil_op(front[2]);
+   ds.FrontFace.StencilFunc = dzn_translate_compare_op(front[3]);
+   ds.BackFace.StencilFailOp = translate_stencil_op(back[0]);
+   ds.BackFace.StencilPassOp = translate_stencil_op(back[1]);
+   ds.BackFace.StencilDepthFailOp = translate_stencil_op(back[2]);
+   ds.BackFace.StencilFunc = dzn_translate_compare_op(back[3]);
+   ds.FrontFace.StencilReadMask = pipeline->zsa.stencil_test.front.compare_mask;
+   ds.BackFace.StencilReadMask = pipeline->zsa.stencil_test.back.compare_mask;
+   ds.FrontFace.StencilWriteMask = pipeline->zsa.stencil_test.front.write_mask;
+   ds.BackFace.StencilWriteMask = pipeline->zsa.stencil_test.back.write_mask;
+
+   if (pdev->options14.IndependentFrontAndBackStencilRefMaskSupported) {
+      D3D12_DEPTH_STENCIL_DESC2 *out = dzn_graphics_pipeline_get_desc(pipeline, stream_buf, ds);
+      if (out)
+         *out = ds;
+   } else {
+      D3D12_DEPTH_STENCIL_DESC1 *out = dzn_graphics_pipeline_get_desc(pipeline, stream_buf, ds);
+      if (out) {
+         out->DepthEnable = ds.DepthEnable;
+         out->DepthWriteMask = ds.DepthWriteMask;
+         out->DepthFunc = ds.DepthFunc;
+         out->DepthBoundsTestEnable = ds.DepthBoundsTestEnable;
+         out->StencilEnable = ds.StencilEnable;
+         out->FrontFace.StencilFailOp = ds.FrontFace.StencilFailOp;
+         out->FrontFace.StencilDepthFailOp = ds.FrontFace.StencilDepthFailOp;
+         out->FrontFace.StencilPassOp = ds.FrontFace.StencilPassOp;
+         out->FrontFace.StencilFunc = ds.FrontFace.StencilFunc;
+         out->BackFace.StencilFailOp = ds.BackFace.StencilFailOp;
+         out->BackFace.StencilDepthFailOp = ds.BackFace.StencilDepthFailOp;
+         out->BackFace.StencilPassOp = ds.BackFace.StencilPassOp;
+         out->BackFace.StencilFunc = ds.BackFace.StencilFunc;
+         out->StencilReadMask = ds.FrontFace.StencilReadMask ?
+            ds.FrontFace.StencilReadMask : ds.BackFace.StencilReadMask;
+         out->StencilWriteMask = ds.FrontFace.StencilWriteMask ?
+            ds.FrontFace.StencilWriteMask : ds.BackFace.StencilWriteMask;
+      }
+   }
+
+   if (raster_off && pipeline->eds.ps_offset) {
+      D3D12_SHADER_BYTECODE *ps =
+         (D3D12_SHADER_BYTECODE *)((uint8_t *)stream_buf + pipeline->eds.ps_offset);
+      ps->pShaderBytecode = NULL;
+      ps->BytecodeLength = 0;
+   }
+}
+
 ID3D12PipelineState *
 dzn_graphics_pipeline_get_state(struct dzn_graphics_pipeline *pipeline,
                                 const struct dzn_graphics_pipeline_variant_key *key)
@@ -2273,6 +2538,7 @@ dzn_graphics_pipeline_get_state(struct dzn_graphics_pipeline *pipeline,
       masked_key.depth_bias = key->depth_bias;
 
    mask_key_for_stencil_state(pdev, pipeline, key, &masked_key);
+   mask_key_for_eds(pipeline, key, &masked_key);
 
    struct hash_entry *he =
       _mesa_hash_table_search(pipeline->variants, &masked_key);
@@ -2304,6 +2570,7 @@ dzn_graphics_pipeline_get_state(struct dzn_graphics_pipeline *pipeline,
          rast->SlopeScaledDepthBias = masked_key.depth_bias.slope_factor;
       }
 
+      update_eds_state(pdev, pipeline, stream_buf, &masked_key);
       update_stencil_state(pdev, pipeline, stream_buf, &masked_key);
 
       ASSERTED HRESULT hres = ID3D12Device4_CreatePipelineState(device->dev, &stream_desc,

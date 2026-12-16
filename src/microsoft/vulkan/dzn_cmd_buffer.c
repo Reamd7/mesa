@@ -3823,11 +3823,13 @@ dzn_cmd_buffer_update_viewports(struct dzn_cmd_buffer *cmdbuf)
    const struct dzn_graphics_pipeline *pipeline =
       (const struct dzn_graphics_pipeline *)cmdbuf->state.pipeline;
 
+   uint32_t vp_count = (pipeline->eds.mask & DZN_DYN_VIEWPORT_COUNT) ?
+      cmdbuf->state.viewport_count : pipeline->vp.count;
    if (!(cmdbuf->state.dirty & DZN_CMD_DIRTY_VIEWPORTS) ||
-       !pipeline->vp.count)
+       !vp_count)
       return;
 
-   ID3D12GraphicsCommandList1_RSSetViewports(cmdbuf->cmdlist, pipeline->vp.count, cmdbuf->state.viewports);
+   ID3D12GraphicsCommandList1_RSSetViewports(cmdbuf->cmdlist, vp_count, cmdbuf->state.viewports);
 }
 
 static void
@@ -3839,7 +3841,9 @@ dzn_cmd_buffer_update_scissors(struct dzn_cmd_buffer *cmdbuf)
    if (!(cmdbuf->state.dirty & DZN_CMD_DIRTY_SCISSORS))
       return;
 
-   if (!pipeline->scissor.count) {
+   uint32_t scissor_count = (pipeline->eds.mask & DZN_DYN_SCISSOR_COUNT) ?
+      cmdbuf->state.scissor_count : pipeline->scissor.count;
+   if (!scissor_count) {
       /* Apply a scissor delimiting the render area. */
       ID3D12GraphicsCommandList1_RSSetScissorRects(cmdbuf->cmdlist, 1, &cmdbuf->state.render.area);
       return;
@@ -3847,15 +3851,15 @@ dzn_cmd_buffer_update_scissors(struct dzn_cmd_buffer *cmdbuf)
 
    D3D12_RECT scissors[MAX_SCISSOR];
 
-   memcpy(scissors, cmdbuf->state.scissors, sizeof(D3D12_RECT) * pipeline->scissor.count);
-   for (uint32_t i = 0; i < pipeline->scissor.count; i++) {
+   memcpy(scissors, cmdbuf->state.scissors, sizeof(D3D12_RECT) * scissor_count);
+   for (uint32_t i = 0; i < scissor_count; i++) {
       scissors[i].left = MAX2(scissors[i].left, cmdbuf->state.render.area.left);
       scissors[i].top = MAX2(scissors[i].top, cmdbuf->state.render.area.top);
       scissors[i].right = MIN2(scissors[i].right, cmdbuf->state.render.area.right);
       scissors[i].bottom = MIN2(scissors[i].bottom, cmdbuf->state.render.area.bottom);
    }
 
-   ID3D12GraphicsCommandList1_RSSetScissorRects(cmdbuf->cmdlist, pipeline->scissor.count, scissors);
+   ID3D12GraphicsCommandList1_RSSetScissorRects(cmdbuf->cmdlist, scissor_count, scissors);
 }
 
 static void
@@ -3863,8 +3867,18 @@ dzn_cmd_buffer_update_vbviews(struct dzn_cmd_buffer *cmdbuf)
 {
    unsigned start, end;
 
-   BITSET_FOREACH_RANGE(start, end, cmdbuf->state.vb.dirty, MAX_VBS)
+   const struct dzn_graphics_pipeline *gfx = (const struct dzn_graphics_pipeline *)
+      cmdbuf->state.bindpoint[VK_PIPELINE_BIND_POINT_GRAPHICS].pipeline;
+   bool dynamic_stride = gfx && (gfx->eds.mask & DZN_DYN_VERTEX_STRIDE);
+
+   BITSET_FOREACH_RANGE(start, end, cmdbuf->state.vb.dirty, MAX_VBS) {
+      if (dynamic_stride) {
+         for (unsigned vb = start; vb < end; vb++)
+            cmdbuf->state.vb.views[vb].StrideInBytes =
+               cmdbuf->vk.dynamic_graphics_state.vi_binding_strides[vb];
+      }
       ID3D12GraphicsCommandList1_IASetVertexBuffers(cmdbuf->cmdlist, start, end - start, &cmdbuf->state.vb.views[start]);
+   }
 
    BITSET_CLEAR_RANGE(cmdbuf->state.vb.dirty, 0, MAX_VBS);
 }
@@ -3958,13 +3972,68 @@ dzn_cmd_buffer_update_depth_bias(struct dzn_cmd_buffer *cmdbuf)
    const struct dzn_graphics_pipeline *gfx = (const struct dzn_graphics_pipeline *)
       cmdbuf->state.bindpoint[VK_PIPELINE_BIND_POINT_GRAPHICS].pipeline;
    if ((cmdbuf->state.dirty & DZN_CMD_DIRTY_DEPTH_BIAS) &&
-       gfx->zsa.dynamic_depth_bias) {
-      assert(cmdbuf->cmdlist9);
+       gfx->zsa.dynamic_depth_bias && cmdbuf->cmdlist9) {
+      bool off = (gfx->eds.mask & DZN_DYN_DEPTH_BIAS_ENABLE) &&
+                 !cmdbuf->state.pipeline_variant.eds.depth_bias;
       ID3D12GraphicsCommandList9_RSSetDepthBias(cmdbuf->cmdlist9,
-                                                cmdbuf->state.pipeline_variant.depth_bias.constant_factor,
-                                                cmdbuf->state.pipeline_variant.depth_bias.clamp,
-                                                cmdbuf->state.pipeline_variant.depth_bias.slope_factor);
+                                                off ? 0.0f : cmdbuf->state.pipeline_variant.depth_bias.constant_factor,
+                                                off ? 0.0f : cmdbuf->state.pipeline_variant.depth_bias.clamp,
+                                                off ? 0.0f : cmdbuf->state.pipeline_variant.depth_bias.slope_factor);
    }
+}
+
+/* VK_EXT_extended_dynamic_state(2): the command buffer's states a graphics
+ * pipeline takes from it, into the variant key; a new key makes the pipeline
+ * state again (dzn_graphics_pipeline_get_state). */
+static void
+dzn_cmd_buffer_update_eds_key(struct dzn_cmd_buffer *cmdbuf)
+{
+   const struct dzn_graphics_pipeline *gfx = (const struct dzn_graphics_pipeline *)
+      cmdbuf->state.bindpoint[VK_PIPELINE_BIND_POINT_GRAPHICS].pipeline;
+   if (!gfx || !(gfx->eds.mask & DZN_DYN_PSO_STATES))
+      return;
+
+   const struct vk_dynamic_graphics_state *dyn = &cmdbuf->vk.dynamic_graphics_state;
+   struct dzn_extended_dynamic_state eds = {
+      .cull_mode = dyn->rs.cull_mode,
+      .front_face = dyn->rs.front_face,
+      .depth_test = dyn->ds.depth.test_enable,
+      .depth_write = dyn->ds.depth.write_enable,
+      .depth_compare = dyn->ds.depth.compare_op,
+      .depth_bounds_test = dyn->ds.depth.bounds_test.enable,
+      .stencil_test = dyn->ds.stencil.test_enable,
+      .depth_bias = dyn->rs.depth_bias.enable,
+      .rasterizer_discard = dyn->rs.rasterizer_discard_enable,
+      .primitive_restart = dyn->ia.primitive_restart_enable,
+      .front = { dyn->ds.stencil.front.op.fail, dyn->ds.stencil.front.op.pass,
+                 dyn->ds.stencil.front.op.depth_fail, dyn->ds.stencil.front.op.compare },
+      .back = { dyn->ds.stencil.back.op.fail, dyn->ds.stencil.back.op.pass,
+                dyn->ds.stencil.back.op.depth_fail, dyn->ds.stencil.back.op.compare },
+   };
+   if (memcmp(&eds, &cmdbuf->state.pipeline_variant.eds, sizeof(eds))) {
+      cmdbuf->state.pipeline_variant.eds = eds;
+      cmdbuf->state.bindpoint[VK_PIPELINE_BIND_POINT_GRAPHICS].dirty |=
+         DZN_CMD_BINDPOINT_DIRTY_PIPELINE;
+      cmdbuf->state.dirty |= DZN_CMD_DIRTY_DEPTH_BIAS;
+   }
+}
+
+/* VK_EXT_extended_dynamic_state: the command buffer's topology, within the
+ * pipeline's class. A triangle fan on a device without them is drawn as a
+ * list here; such a device needs its pipeline's static topology. */
+static void
+dzn_cmd_buffer_update_topology(struct dzn_cmd_buffer *cmdbuf)
+{
+   const struct dzn_graphics_pipeline *gfx = (const struct dzn_graphics_pipeline *)
+      cmdbuf->state.bindpoint[VK_PIPELINE_BIND_POINT_GRAPHICS].pipeline;
+   if (!gfx || !(gfx->eds.mask & DZN_DYN_TOPOLOGY))
+      return;
+   struct dzn_physical_device *pdev =
+      container_of(cmdbuf->vk.base.device->physical, struct dzn_physical_device, vk);
+   ID3D12GraphicsCommandList1_IASetPrimitiveTopology(cmdbuf->cmdlist,
+      dzn_translate_prim_topology(cmdbuf->vk.dynamic_graphics_state.ia.primitive_topology,
+                                  gfx->ia.patch_control_points,
+                                  pdev->options15.TriangleFanSupported));
 }
 
 static VkResult
@@ -4107,7 +4176,9 @@ dzn_cmd_buffer_prepare_draw(struct dzn_cmd_buffer *cmdbuf, bool indexed)
    if (indexed)
       dzn_cmd_buffer_update_ibview(cmdbuf);
 
+   dzn_cmd_buffer_update_eds_key(cmdbuf);
    dzn_cmd_buffer_update_pipeline(cmdbuf, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   dzn_cmd_buffer_update_topology(cmdbuf);
    VkResult result =
       dzn_cmd_buffer_update_heaps(cmdbuf, VK_PIPELINE_BIND_POINT_GRAPHICS);
    if (result != VK_SUCCESS)
@@ -5624,6 +5695,30 @@ dzn_CmdSetViewport(VkCommandBuffer commandBuffer,
       cmdbuf->state.bindpoint[VK_PIPELINE_BIND_POINT_GRAPHICS].dirty |=
          DZN_CMD_BINDPOINT_DIRTY_SYSVALS;
    }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+dzn_CmdSetViewportWithCount(VkCommandBuffer commandBuffer,
+                            uint32_t viewportCount,
+                            const VkViewport *pViewports)
+{
+   VK_FROM_HANDLE(dzn_cmd_buffer, cmdbuf, commandBuffer);
+
+   dzn_CmdSetViewport(commandBuffer, 0, viewportCount, pViewports);
+   cmdbuf->state.viewport_count = viewportCount;
+   cmdbuf->state.dirty |= DZN_CMD_DIRTY_VIEWPORTS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+dzn_CmdSetScissorWithCount(VkCommandBuffer commandBuffer,
+                           uint32_t scissorCount,
+                           const VkRect2D *pScissors)
+{
+   VK_FROM_HANDLE(dzn_cmd_buffer, cmdbuf, commandBuffer);
+
+   dzn_CmdSetScissor(commandBuffer, 0, scissorCount, pScissors);
+   cmdbuf->state.scissor_count = scissorCount;
+   cmdbuf->state.dirty |= DZN_CMD_DIRTY_SCISSORS;
 }
 
 VKAPI_ATTR void VKAPI_CALL

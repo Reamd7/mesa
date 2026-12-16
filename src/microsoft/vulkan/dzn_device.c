@@ -157,6 +157,8 @@ dzn_physical_device_get_extensions(struct dzn_physical_device *pdev)
       .EXT_debug_marker                      = true,
       .EXT_depth_clip_control                = true,
       .EXT_descriptor_indexing               = pdev->shader_model >= D3D_SHADER_MODEL_6_6,
+      .EXT_extended_dynamic_state            = true,
+      .EXT_extended_dynamic_state2           = true,
 #if defined(_WIN32)
       .EXT_external_memory_host              = pdev->dev13,
 #endif
@@ -836,6 +838,13 @@ dzn_physical_device_get_features(const struct dzn_physical_device *pdev,
       .textureCompressionASTC_HDR         = false,
       .shaderZeroInitializeWorkgroupMemory = true,
       .dynamicRendering                   = true,
+
+      /* VK_EXT_extended_dynamic_state(2): the states D3D12 keeps in the pipeline
+       * state object are made in variants (dzn_graphics_pipeline_get_state). */
+      .extendedDynamicState               = true,
+      .extendedDynamicState2              = true,
+      .extendedDynamicState2LogicOp       = false,
+      .extendedDynamicState2PatchControlPoints = false,
       .shaderIntegerDotProduct            = true,
       .maintenance4                       = false,
       .shaderExpectAssume                 = true,

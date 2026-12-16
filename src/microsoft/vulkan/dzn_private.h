@@ -610,8 +610,55 @@ struct dzn_rendering_attachment {
    VkAttachmentStoreOp store_op;
 };
 
+/* VK_EXT_extended_dynamic_state(2): which states a graphics pipeline takes from
+ * the command buffer (dzn_graphics_pipeline::eds.mask). */
+enum dzn_dynamic_state {
+   DZN_DYN_CULL_MODE = BITFIELD_BIT(0),
+   DZN_DYN_FRONT_FACE = BITFIELD_BIT(1),
+   DZN_DYN_TOPOLOGY = BITFIELD_BIT(2),
+   DZN_DYN_VIEWPORT_COUNT = BITFIELD_BIT(3),
+   DZN_DYN_SCISSOR_COUNT = BITFIELD_BIT(4),
+   DZN_DYN_VERTEX_STRIDE = BITFIELD_BIT(5),
+   DZN_DYN_DEPTH_TEST = BITFIELD_BIT(6),
+   DZN_DYN_DEPTH_WRITE = BITFIELD_BIT(7),
+   DZN_DYN_DEPTH_COMPARE = BITFIELD_BIT(8),
+   DZN_DYN_DEPTH_BOUNDS_TEST = BITFIELD_BIT(9),
+   DZN_DYN_STENCIL_TEST = BITFIELD_BIT(10),
+   DZN_DYN_STENCIL_OP = BITFIELD_BIT(11),
+   DZN_DYN_DEPTH_BIAS_ENABLE = BITFIELD_BIT(12),
+   DZN_DYN_RASTERIZER_DISCARD = BITFIELD_BIT(13),
+   DZN_DYN_PRIMITIVE_RESTART = BITFIELD_BIT(14),
+};
+
+/* The dynamic states D3D12 keeps in the pipeline state object: a pipeline that
+ * takes one of them from the command buffer is made in variants. */
+#define DZN_DYN_PSO_STATES (DZN_DYN_CULL_MODE | DZN_DYN_FRONT_FACE | \
+                            DZN_DYN_DEPTH_TEST | DZN_DYN_DEPTH_WRITE | \
+                            DZN_DYN_DEPTH_COMPARE | DZN_DYN_DEPTH_BOUNDS_TEST | \
+                            DZN_DYN_STENCIL_TEST | DZN_DYN_STENCIL_OP | \
+                            DZN_DYN_DEPTH_BIAS_ENABLE | DZN_DYN_RASTERIZER_DISCARD | \
+                            DZN_DYN_PRIMITIVE_RESTART)
+
+/* The extended dynamic states a variant is made for; each is kept in a
+ * variant's key only where its pipeline takes it from the command buffer. */
+struct dzn_extended_dynamic_state {
+   uint8_t cull_mode;
+   uint8_t front_face;
+   uint8_t depth_test;
+   uint8_t depth_write;
+   uint8_t depth_compare;
+   uint8_t depth_bounds_test;
+   uint8_t stencil_test;
+   uint8_t depth_bias;
+   uint8_t rasterizer_discard;
+   uint8_t primitive_restart;
+   /* VkStencilOp fail, pass, depth fail, and VkCompareOp compare. */
+   uint8_t front[4], back[4];
+};
+
 struct dzn_graphics_pipeline_variant_key {
    D3D12_INDEX_BUFFER_STRIP_CUT_VALUE ib_strip_cut;
+   struct dzn_extended_dynamic_state eds;
    struct {
       int constant_factor;
       float slope_factor;
@@ -668,6 +715,8 @@ struct dzn_cmd_buffer_state {
    } blend;
    D3D12_VIEWPORT viewports[MAX_VP];
    D3D12_RECT scissors[MAX_SCISSOR];
+   /* vkCmdSetViewportWithCount / vkCmdSetScissorWithCount */
+   uint32_t viewport_count, scissor_count;
    struct {
       struct dzn_cmd_buffer_push_constant_state gfx, compute;
    } push_constant;
@@ -1001,7 +1050,20 @@ struct dzn_graphics_pipeline {
    struct {
       bool triangle_fan;
       D3D_PRIMITIVE_TOPOLOGY topology;
+      uint32_t patch_control_points;
    } ia;
+
+   /* VK_EXT_extended_dynamic_state(2): the states taken from the command buffer
+    * (enum dzn_dynamic_state), and the create info's values of the states a
+    * variant rebuilds. */
+   struct {
+      uint32_t mask;
+      struct dzn_extended_dynamic_state statics;
+      float depth_bias_constant, depth_bias_slope, depth_bias_clamp;
+      bool has_depth, has_stencil;
+      /* The fragment shader's D3D12_SHADER_BYTECODE in the stream template, or 0. */
+      uint32_t ps_offset;
+   } eds;
 
    struct {
       unsigned count;
@@ -1071,6 +1133,28 @@ struct dzn_graphics_pipeline {
    ID3D12CommandSignature *indirect_cmd_sigs[DZN_NUM_INDIRECT_DRAW_CMD_SIGS];
    struct hash_table *custom_stride_cmd_sigs;
 };
+
+/* The rasterizer is off where discard is static in the create info. */
+static inline bool
+dzn_graphics_pipeline_static_discard(const struct dzn_graphics_pipeline *pipeline,
+                                     const VkPipelineRasterizationStateCreateInfo *rast)
+{
+   return rast->rasterizerDiscardEnable &&
+          !(pipeline->eds.mask & DZN_DYN_RASTERIZER_DISCARD);
+}
+
+/* Every primitive is culled where front-and-back culling is static. */
+static inline bool
+dzn_graphics_pipeline_static_cull_all(const struct dzn_graphics_pipeline *pipeline,
+                                      const VkPipelineRasterizationStateCreateInfo *rast)
+{
+   return rast->cullMode == VK_CULL_MODE_FRONT_AND_BACK &&
+          !(pipeline->eds.mask & DZN_DYN_CULL_MODE);
+}
+
+D3D12_PRIMITIVE_TOPOLOGY
+dzn_translate_prim_topology(VkPrimitiveTopology in, unsigned patch_control_points,
+                            bool support_triangle_fan);
 
 #define dzn_graphics_pipeline_get_desc(pipeline, streambuf, name) \
    (void *)(pipeline->templates.desc_offsets.name == 0 ? NULL : \
