@@ -80,6 +80,9 @@ spirv_caps = {
    .Int64 = true,
    .Float64 = true,
    .Tessellation = true,
+   .DemoteToHelperInvocation = true,
+   .VulkanMemoryModel = true,
+   .VulkanMemoryModelDeviceScope = true,
    .PhysicalStorageBufferAddresses = true,
    .VariablePointersStorageBuffer = true,
    .VariablePointers = true,
@@ -128,6 +131,23 @@ dxil_spirv_nir_prep(nir_shader *nir)
 
    /* Pick off the single entrypoint that we want */
    nir_remove_non_entrypoints(nir);
+
+   /* VK_KHR_zero_initialize_workgroup_memory: workgroup variables initialized
+    * to OpConstantNull. Every invocation stores the zeros at the top of the
+    * entrypoint, then a workgroup barrier orders those stores before any
+    * invocation's own: the barrier goes in first, and the initializer stores
+    * land before it (nir_lower_variable_initializers inserts at the top).
+    */
+   if (nir->info.zero_initialize_shared_memory &&
+       mesa_shader_stage_uses_workgroup(nir->info.stage)) {
+      nir_function_impl *entry = nir_shader_get_entrypoint(nir);
+      nir_builder b = nir_builder_at(nir_before_impl(entry));
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                      .memory_scope = SCOPE_WORKGROUP,
+                      .memory_semantics = NIR_MEMORY_ACQ_REL,
+                      .memory_modes = nir_var_mem_shared);
+      NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_mem_shared);
+   }
 
    /* Now that we've deleted all but the main function, we can go ahead and
    * lower the rest of the constant initializers.  We do this here so that
