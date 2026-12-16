@@ -206,6 +206,9 @@ dzn_meta_clears_get_pso(struct dzn_device *device,
 struct dzn_physical_device {
    struct vk_physical_device vk;
 
+   /* The D3D12 driver's compiled pipeline states, kept on disk (dzn_pipeline_create_pso) */
+   struct disk_cache *pso_cache;
+
    struct vk_physical_device_dispatch_table dispatch;
 
    IUnknown *adapter;
@@ -367,6 +370,11 @@ VkResult dzn_meta_init(struct dzn_device *device);
 const struct dzn_meta_blit *
 dzn_meta_blits_get_context(struct dzn_device *device,
                            const struct dzn_meta_blit_key *key);
+
+ID3D12RootSignature *
+dzn_device_create_root_sig_hashed(struct dzn_device *device,
+                                  const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc,
+                                  uint8_t *sig_hash);
 
 ID3D12RootSignature *
 dzn_device_create_root_sig(struct dzn_device *device,
@@ -934,6 +942,8 @@ struct dzn_pipeline_layout {
       uint32_t dynamic_buffer_bindless_param_idx;
       D3D12_DESCRIPTOR_HEAP_TYPE type[MAX_SHADER_VISIBILITIES];
       ID3D12RootSignature *sig;
+      /* BLAKE3 of the serialized root signature: its identity across processes (dzn_pipeline_create_pso) */
+      uint8_t sig_hash[BLAKE3_KEY_LEN];
    } root;
    struct {
       uint8_t hash[BLAKE3_KEY_LEN];
@@ -1014,6 +1024,7 @@ struct dzn_pipeline {
       uint32_t dynamic_buffer_bindless_param_idx;
       D3D12_DESCRIPTOR_HEAP_TYPE type[MAX_SHADER_VISIBILITIES];
       ID3D12RootSignature *sig;
+      uint8_t sig_hash[BLAKE3_KEY_LEN];
    } root;
    struct dzn_pipeline_layout_set sets[MAX_SETS];
    uint32_t set_count;

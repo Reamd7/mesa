@@ -900,7 +900,7 @@ dzn_pipeline_layout_create(struct dzn_device *device,
       };
    }
 
-   layout->root.sig = dzn_device_create_root_sig(device, &root_sig_desc);
+   layout->root.sig = dzn_device_create_root_sig_hashed(device, &root_sig_desc, layout->root.sig_hash);
    vk_free2(&device->vk.alloc, pAllocator, ranges);
    vk_free2(&device->vk.alloc, pAllocator, static_sampler_descs);
 

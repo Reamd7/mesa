@@ -39,6 +39,8 @@
 #include "vk_pipeline_cache.h"
 
 #include "util/u_debug.h"
+#include "util/os_time.h"
+#include "util/disk_cache.h"
 
 #define d3d12_pipeline_state_stream_new_desc(__stream, __maxstreamsz, __id, __type, __desc) \
    __type *__desc; \
@@ -64,6 +66,219 @@
 
 #define d3d12_compute_pipeline_state_stream_new_desc(__stream, __id, __type, __desc) \
    d3d12_pipeline_state_stream_new_desc_abbrev(__stream, MAX_COMPUTE_PIPELINE_STATE_STREAM_SIZE, __id, __type, __desc)
+
+/* The pipeline state stream's identity across processes, for dzn_pipeline_create_pso: each subobject's type and
+ * contents, the bytes behind its pointers (shader bytecode, input elements and their semantic names, view instance
+ * locations) and, for the root signature, the hash of its serialized form. False for a subobject type this does not
+ * know, or one that appears twice (that pipeline is not cached).
+ *
+ * D3D12 reads the stream in any order, and Dozen's order is not stable: a shader's slot is added when Dozen gets the
+ * shader, so a shader found in the vk_pipeline_cache comes before one compiled with it, and a whole pipeline found
+ * there puts its input layout before its shaders. The same pipeline state thus arrives in different orders depending
+ * on what the application's VkPipelineCache already held, so each subobject is hashed alone and the digests go in by
+ * type.
+ */
+#define DZN_PSO_SUBOBJ(T) struct { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type; T desc; }
+
+static bool
+dzn_pso_stream_hash(const uint8_t *root_sig_hash,
+                    const D3D12_PIPELINE_STATE_STREAM_DESC *stream,
+                    blake3_hasher *key)
+{
+   const uint8_t *base = stream->pPipelineStateSubobjectStream;
+   uint8_t digests[64][BLAKE3_KEY_LEN];
+   uint64_t present = 0;
+   size_t off = 0;
+
+   while (off < stream->SizeInBytes) {
+      off = ALIGN_POT(off, alignof(void *));
+      if (off >= stream->SizeInBytes)
+         break;
+
+      const void *at = base + off;
+      D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = *(const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE *)at;
+      if ((unsigned)type >= ARRAY_SIZE(digests) || (present & BITFIELD64_BIT(type)))
+         return false;
+      blake3_hasher sub;
+      blake3_hasher *ctx = &sub;
+      size_t size;
+      _mesa_blake3_init(&sub);
+
+#define DZN_PSO_RAW(T) do { \
+         const DZN_PSO_SUBOBJ(T) *w = at; \
+         _mesa_blake3_update(ctx, &w->desc, sizeof(w->desc)); \
+         size = sizeof(*w); \
+      } while (0)
+
+      switch (type) {
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE: {
+         const DZN_PSO_SUBOBJ(ID3D12RootSignature *) *w = at;
+         _mesa_blake3_update(ctx, root_sig_hash, BLAKE3_KEY_LEN);
+         size = sizeof(*w);
+         break;
+      }
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS:
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS:
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS:
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS: {
+         const DZN_PSO_SUBOBJ(D3D12_SHADER_BYTECODE) *w = at;
+         uint64_t len = w->desc.pShaderBytecode ? w->desc.BytecodeLength : 0;
+         _mesa_blake3_update(ctx, &len, sizeof(len));
+         if (len)
+            _mesa_blake3_update(ctx, w->desc.pShaderBytecode, len);
+         size = sizeof(*w);
+         break;
+      }
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT: {
+         const DZN_PSO_SUBOBJ(D3D12_INPUT_LAYOUT_DESC) *w = at;
+         _mesa_blake3_update(ctx, &w->desc.NumElements, sizeof(w->desc.NumElements));
+         for (uint32_t i = 0; i < w->desc.NumElements; i++) {
+            const D3D12_INPUT_ELEMENT_DESC *e = &w->desc.pInputElementDescs[i];
+            const char *name = e->SemanticName ? e->SemanticName : "";
+            _mesa_blake3_update(ctx, name, strlen(name) + 1);
+            _mesa_blake3_update(ctx, &e->SemanticIndex, sizeof(e->SemanticIndex));
+            _mesa_blake3_update(ctx, &e->Format, sizeof(e->Format));
+            _mesa_blake3_update(ctx, &e->InputSlot, sizeof(e->InputSlot));
+            _mesa_blake3_update(ctx, &e->AlignedByteOffset, sizeof(e->AlignedByteOffset));
+            _mesa_blake3_update(ctx, &e->InputSlotClass, sizeof(e->InputSlotClass));
+            _mesa_blake3_update(ctx, &e->InstanceDataStepRate, sizeof(e->InstanceDataStepRate));
+         }
+         size = sizeof(*w);
+         break;
+      }
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING: {
+         const DZN_PSO_SUBOBJ(D3D12_VIEW_INSTANCING_DESC) *w = at;
+         _mesa_blake3_update(ctx, &w->desc.ViewInstanceCount, sizeof(w->desc.ViewInstanceCount));
+         _mesa_blake3_update(ctx, &w->desc.Flags, sizeof(w->desc.Flags));
+         if (w->desc.pViewInstanceLocations && w->desc.ViewInstanceCount)
+            _mesa_blake3_update(ctx, w->desc.pViewInstanceLocations,
+                                w->desc.ViewInstanceCount * sizeof(*w->desc.pViewInstanceLocations));
+         size = sizeof(*w);
+         break;
+      }
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND: DZN_PSO_RAW(D3D12_BLEND_DESC); break;
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK: DZN_PSO_RAW(UINT); break;
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK: DZN_PSO_RAW(UINT); break;
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER: DZN_PSO_RAW(D3D12_RASTERIZER_DESC); break;
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1: DZN_PSO_RAW(D3D12_RASTERIZER_DESC1); break;
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2: DZN_PSO_RAW(D3D12_RASTERIZER_DESC2); break;
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL: DZN_PSO_RAW(D3D12_DEPTH_STENCIL_DESC); break;
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1: DZN_PSO_RAW(D3D12_DEPTH_STENCIL_DESC1); break;
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2: DZN_PSO_RAW(D3D12_DEPTH_STENCIL_DESC2); break;
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT: DZN_PSO_RAW(DXGI_FORMAT); break;
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE: DZN_PSO_RAW(D3D12_INDEX_BUFFER_STRIP_CUT_VALUE); break;
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY: DZN_PSO_RAW(D3D12_PRIMITIVE_TOPOLOGY_TYPE); break;
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS: DZN_PSO_RAW(D3D12_RT_FORMAT_ARRAY); break;
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC: DZN_PSO_RAW(DXGI_SAMPLE_DESC); break;
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS: DZN_PSO_RAW(D3D12_PIPELINE_STATE_FLAGS); break;
+      default:
+         return false;
+      }
+#undef DZN_PSO_RAW
+      _mesa_blake3_final(&sub, digests[type]);
+      present |= BITFIELD64_BIT(type);
+      off += size;
+   }
+   u_foreach_bit64(type, present) {
+      uint32_t t = type;
+      _mesa_blake3_update(key, &t, sizeof(t));
+      _mesa_blake3_update(key, digests[type], BLAKE3_KEY_LEN);
+   }
+   return true;
+}
+
+static bool
+dzn_pso_cache_log(void)
+{
+   static int log = -1;
+   if (log < 0)
+      log = debug_get_bool_option("DZN_PSO_CACHE_LOG", false);
+   return log;
+}
+
+/* ID3D12Device::CreatePipelineState through a cache of the D3D12 driver's compiled pipelines (GetCachedBlob,
+ * handed back as CACHED_PSO) in the physical device's disk cache, so a pipeline's driver compile is paid once per
+ * driver and not once per process. D3D12 checks a cached blob against the description, the adapter and the driver
+ * version and refuses one that does not match: that entry is dropped and the pipeline compiled (and stored) again.
+ */
+static HRESULT
+dzn_pipeline_create_pso(struct dzn_device *device,
+                        const uint8_t *root_sig_hash,
+                        const D3D12_PIPELINE_STATE_STREAM_DESC *stream,
+                        ID3D12PipelineState **out)
+{
+   struct disk_cache *cache =
+      container_of(device->vk.physical, struct dzn_physical_device, vk)->pso_cache;
+   cache_key key;
+   bool keyed = false;
+   int64_t t0 = dzn_pso_cache_log() ? os_time_get_nano() : 0;
+
+   if (cache) {
+      static const char tag[] = "dzn-pso-2";
+      blake3_hasher ctx;
+      uint8_t hash[BLAKE3_KEY_LEN];
+
+      _mesa_blake3_init(&ctx);
+      _mesa_blake3_update(&ctx, tag, sizeof(tag));
+      if (dzn_pso_stream_hash(root_sig_hash, stream, &ctx)) {
+         _mesa_blake3_final(&ctx, hash);
+         disk_cache_compute_key(cache, hash, sizeof(hash), key);
+         keyed = true;
+      }
+   }
+
+   if (keyed) {
+      size_t size = 0;
+      void *blob = disk_cache_get(cache, key, &size);
+      if (blob) {
+         uintptr_t buf[(MAX_GFX_PIPELINE_STATE_STREAM_SIZE + 64) / sizeof(uintptr_t)];
+         D3D12_PIPELINE_STATE_STREAM_DESC with = {
+            .SizeInBytes = stream->SizeInBytes,
+            .pPipelineStateSubobjectStream = buf,
+         };
+
+         assert(stream->SizeInBytes <= MAX_GFX_PIPELINE_STATE_STREAM_SIZE);
+         memcpy(buf, stream->pPipelineStateSubobjectStream, stream->SizeInBytes);
+         d3d12_pipeline_state_stream_new_desc_abbrev(&with, sizeof(buf), CACHED_PSO,
+                                                     D3D12_CACHED_PIPELINE_STATE, cached);
+         cached->pCachedBlob = blob;
+         cached->CachedBlobSizeInBytes = size;
+
+         HRESULT hr = ID3D12Device4_CreatePipelineState(device->dev, &with, &IID_ID3D12PipelineState,
+                                                        (void **)out);
+         free(blob);
+         if (SUCCEEDED(hr)) {
+            if (t0)
+               fprintf(stderr, "dzn: pipeline state from the cache (%zu bytes) in %.1f ms\n", size,
+                       (os_time_get_nano() - t0) / 1e6);
+            return hr;
+         }
+         if (t0)
+            fprintf(stderr, "dzn: cached pipeline state refused (0x%08x): compiling it\n", (unsigned)hr);
+         disk_cache_remove(cache, key);
+      }
+   }
+
+   HRESULT hr = ID3D12Device4_CreatePipelineState(device->dev, stream, &IID_ID3D12PipelineState, (void **)out);
+   if (SUCCEEDED(hr) && keyed) {
+      ID3DBlob *blob = NULL;
+      if (SUCCEEDED(ID3D12PipelineState_GetCachedBlob(*out, &blob)) && blob) {
+         disk_cache_put(cache, key, ID3D10Blob_GetBufferPointer(blob), ID3D10Blob_GetBufferSize(blob), NULL);
+         ID3D10Blob_Release(blob);
+         /* written now, not left on the cache's queue: a Vulkan client that ends without running exit handlers
+          * (x86sim's mtlvk, ended with its phone) lost about half of a first run's pipelines. A few kilobytes
+          * after a compile of tens of milliseconds.
+          */
+         disk_cache_wait_for_idle(cache);
+      }
+   }
+   if (t0)
+      fprintf(stderr, "dzn: pipeline state compiled%s in %.1f ms\n", keyed ? " and stored" : " (not cacheable)",
+              (os_time_get_nano() - t0) / 1e6);
+   return hr;
+}
 
 static bool
 gfx_pipeline_variant_key_equal(const void *a, const void *b)
@@ -1916,6 +2131,7 @@ dzn_pipeline_init(struct dzn_pipeline *pipeline,
    memcpy(pipeline->root.type, layout->root.type, sizeof(pipeline->root.type));
    pipeline->root.sig = layout->root.sig;
    ID3D12RootSignature_AddRef(pipeline->root.sig);
+   memcpy(pipeline->root.sig_hash, layout->root.sig_hash, sizeof(pipeline->root.sig_hash));
 
    STATIC_ASSERT(sizeof(layout->desc_count) == sizeof(pipeline->desc_count));
    memcpy(pipeline->desc_count, layout->desc_count, sizeof(pipeline->desc_count));
@@ -2237,9 +2453,8 @@ dzn_graphics_pipeline_create(struct dzn_device *device,
    }
 
    if (!pipeline->variants) {
-      hres = ID3D12Device4_CreatePipelineState(device->dev, stream_desc,
-                                               &IID_ID3D12PipelineState,
-                                               (void **)&pipeline->base.state);
+      hres = dzn_pipeline_create_pso(device, pipeline->base.root.sig_hash, stream_desc,
+                                     &pipeline->base.state);
       if (FAILED(hres)) {
          ret = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
          goto out;
@@ -2573,9 +2788,8 @@ dzn_graphics_pipeline_get_state(struct dzn_graphics_pipeline *pipeline,
       update_eds_state(pdev, pipeline, stream_buf, &masked_key);
       update_stencil_state(pdev, pipeline, stream_buf, &masked_key);
 
-      ASSERTED HRESULT hres = ID3D12Device4_CreatePipelineState(device->dev, &stream_desc,
-                                                                &IID_ID3D12PipelineState,
-                                                                (void**)(&variant->state));
+      ASSERTED HRESULT hres = dzn_pipeline_create_pso(device, pipeline->base.root.sig_hash, &stream_desc,
+                                                      &variant->state);
       assert(!FAILED(hres));
       he = _mesa_hash_table_insert(pipeline->variants, &variant->key, variant);
       assert(he);
@@ -2968,9 +3182,8 @@ dzn_compute_pipeline_create(struct dzn_device *device,
    if (ret != VK_SUCCESS)
       goto out;
 
-   if (FAILED(ID3D12Device4_CreatePipelineState(device->dev, &stream_desc,
-                                                &IID_ID3D12PipelineState,
-                                                (void **)&pipeline->base.state)))
+   if (FAILED(dzn_pipeline_create_pso(device, pipeline->base.root.sig_hash, &stream_desc,
+                                      &pipeline->base.state)))
       ret = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
 out:

@@ -37,6 +37,7 @@
 
 #include "util/u_debug.h"
 #include "util/disk_cache.h"
+#include "util/hex.h"
 #include "util/macros.h"
 #include "util/mesa-blake3.h"
 #include "util/u_dl.h"
@@ -243,6 +244,7 @@ dzn_physical_device_destroy(struct vk_physical_device *physical)
 
    dzn_physical_device_release(pdev);
    dzn_wsi_finish(pdev);
+   disk_cache_destroy(pdev->pso_cache);
    vk_physical_device_finish(&pdev->vk);
    vk_free(&instance->vk.alloc, pdev);
 }
@@ -1221,6 +1223,21 @@ dzn_physical_device_create(struct vk_instance *instance,
 
    dzn_physical_device_init_memory(pdev);
    dzn_physical_device_init_uuids(pdev);
+
+   /* The D3D12 driver's compiled pipeline states on disk (dzn_pipeline_create_pso): their compiles are most of a
+    * first draw's cost (the Intel driver's compiler took seconds per boot under WSL, where nothing else keeps
+    * them). Keyed by the pipeline cache UUID (this build and the D3D12 caps it lowers for) and the device UUID; a
+    * driver update makes D3D12 refuse the stale blobs, which are then compiled and stored again.
+    *
+    * Not vk.disk_cache: with it, vk_pipeline_cache keeps NIR and DXIL on disk too, and a pipeline whose shaders
+    * come from there reaches D3D12 with other DXIL bytes (and input layout) than one compiled from SPIR-V, so its
+    * key differed between a process that compiled and one that loaded: half of a first run's pipelines were
+    * compiled again by the second. NIR and DXIL stay in memory, as before, and are cheap next to the driver.
+    */
+   char cache_id[VK_UUID_SIZE * 4 + 1];
+   mesa_bytes_to_hex(cache_id, pdev->pipeline_cache_uuid, VK_UUID_SIZE);
+   mesa_bytes_to_hex(cache_id + VK_UUID_SIZE * 2, pdev->device_uuid, VK_UUID_SIZE);
+   pdev->pso_cache = disk_cache_create("dzn", cache_id, 0);
 
    if (dzn_instance->debug_flags & DZN_DEBUG_MULTIVIEW)
       pdev->options3.ViewInstancingTier = D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED;
@@ -2730,9 +2747,23 @@ ID3D12RootSignature *
 dzn_device_create_root_sig(struct dzn_device *device,
                            const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc)
 {
+   return dzn_device_create_root_sig_hashed(device, desc, NULL);
+}
+
+/* As dzn_device_create_root_sig, also writing the BLAKE3 of the serialized root signature to sig_hash (if not
+ * NULL): what identifies it to the pipeline cache across processes.
+ */
+ID3D12RootSignature *
+dzn_device_create_root_sig_hashed(struct dzn_device *device,
+                                  const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc,
+                                  uint8_t *sig_hash)
+{
    ID3DBlob *sig = serialize_root_sig(device, desc);
    if (!sig)
       return NULL;
+
+   if (sig_hash)
+      _mesa_blake3_compute(ID3D10Blob_GetBufferPointer(sig), ID3D10Blob_GetBufferSize(sig), sig_hash);
 
    ID3D12RootSignature *root_sig = NULL;
    ID3D12Device1_CreateRootSignature(device->dev, 0,
