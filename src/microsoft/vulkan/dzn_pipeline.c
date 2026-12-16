@@ -386,7 +386,8 @@ adjust_var_bindings(nir_shader *shader,
          .dynamic_buffer_binding = layout->dynamic_buffer_count ? layout->set_count : ~0,
          .num_descriptor_sets = layout->set_count,
          .callback_context = (void *)layout,
-         .remap_binding = adjust_to_bindless_cb
+         .remap_binding = adjust_to_bindless_cb,
+         .null_descriptors = true,
       };
       bool ret = dxil_spirv_nir_lower_bindless(shader, &options);
       /* We skipped remapping variable bindings in the hashing loop, but if there's static

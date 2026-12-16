@@ -114,6 +114,55 @@ lower_vulkan_resource_index(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+/* The null descriptor of an access of dimension `dim` (array where `array`)
+ * through a UAV where `uav`, or -1 where the device keeps none of that kind. */
+static int
+null_descriptor_slot(enum glsl_sampler_dim dim, bool array, bool uav)
+{
+   switch (dim) {
+   case GLSL_SAMPLER_DIM_BUF:
+      return uav ? DXIL_SPIRV_NULL_UAV_BUFFER : DXIL_SPIRV_NULL_SRV_BUFFER;
+   case GLSL_SAMPLER_DIM_1D:
+      if (uav)
+         return array ? DXIL_SPIRV_NULL_UAV_1D_ARRAY : DXIL_SPIRV_NULL_UAV_1D;
+      return array ? DXIL_SPIRV_NULL_SRV_1D_ARRAY : DXIL_SPIRV_NULL_SRV_1D;
+   case GLSL_SAMPLER_DIM_2D:
+   case GLSL_SAMPLER_DIM_RECT:
+   case GLSL_SAMPLER_DIM_EXTERNAL:
+   case GLSL_SAMPLER_DIM_SUBPASS:
+      if (uav)
+         return array ? DXIL_SPIRV_NULL_UAV_2D_ARRAY : DXIL_SPIRV_NULL_UAV_2D;
+      return array ? DXIL_SPIRV_NULL_SRV_2D_ARRAY : DXIL_SPIRV_NULL_SRV_2D;
+   case GLSL_SAMPLER_DIM_MS:
+   case GLSL_SAMPLER_DIM_SUBPASS_MS:
+      if (uav)
+         return -1;
+      return array ? DXIL_SPIRV_NULL_SRV_2D_MS_ARRAY : DXIL_SPIRV_NULL_SRV_2D_MS;
+   case GLSL_SAMPLER_DIM_3D:
+      return uav ? DXIL_SPIRV_NULL_UAV_3D : DXIL_SPIRV_NULL_SRV_3D;
+   case GLSL_SAMPLER_DIM_CUBE:
+      /* Storage cubes are accessed as 2D arrays. */
+      if (uav)
+         return DXIL_SPIRV_NULL_UAV_2D_ARRAY;
+      return array ? DXIL_SPIRV_NULL_SRV_CUBE_ARRAY : DXIL_SPIRV_NULL_SRV_CUBE;
+   default:
+      return -1;
+   }
+}
+
+/* `index`, or the null descriptor of the access's kind where `index` is the null
+ * sentinel (dxil_spirv_nir.h). */
+static nir_def *
+null_descriptor_or(nir_builder *b, nir_def *index, enum glsl_sampler_dim dim, bool array,
+                   bool uav, const struct dxil_spirv_nir_lower_bindless_options *options)
+{
+   int slot = options->null_descriptors ? null_descriptor_slot(dim, array, uav) : -1;
+   if (slot < 0)
+      return index;
+   return nir_bcsel(b, nir_ieq_imm(b, index, DXIL_SPIRV_NULL_DESCRIPTOR_INDEX),
+                    nir_imm_int(b, slot), index);
+}
+
 static bool
 lower_bindless_tex_src(nir_builder *b, nir_tex_instr *tex,
                        nir_tex_src_type old, nir_tex_src_type new,
@@ -129,6 +178,8 @@ lower_bindless_tex_src(nir_builder *b, nir_tex_instr *tex,
    nir_def *handle = lower_deref_to_index(b, deref, is_sampler_handle, options);
    if (!handle)
       return false;
+   if (!is_sampler_handle)
+      handle = null_descriptor_or(b, handle, tex->sampler_dim, tex->is_array, false, options);
 
    nir_src_rewrite(&tex->src[index].src, handle);
    tex->src[index].src_type = new;
@@ -151,6 +202,8 @@ lower_bindless_image_intr(nir_builder *b, nir_intrinsic_instr *intr, struct dxil
    nir_def *handle = lower_deref_to_index(b, deref, false, options);
    if (!handle)
       return false;
+   handle = null_descriptor_or(b, handle, nir_intrinsic_image_dim(intr),
+                               nir_intrinsic_image_array(intr), true, options);
 
    nir_rewrite_image_intrinsic(intr, handle, nir_image_intrinsic_type_bindless);
    return true;

@@ -1525,6 +1525,15 @@ dzn_descriptor_set_write_image_view_desc(struct dzn_device *device,
    if (heap_offset == ~0)
       return;
 
+   /* nullDescriptor (bindless only): the lowering takes the sentinel to the
+    * null descriptor of the access's kind. */
+   if (!iview) {
+      if (device->bindless)
+         set->pool->bindless.map[set->heap_offsets[0] + heap_offset].texture_idx =
+            DXIL_SPIRV_NULL_DESCRIPTOR_INDEX;
+      return;
+   }
+
    if (device->bindless) {
       dzn_bindless_descriptor_set_write_image_view_desc(set->pool->bindless.map,
                                                         desc_type,
@@ -1580,6 +1589,13 @@ dzn_descriptor_set_write_buffer_view_desc(struct dzn_device *device,
    if (heap_offset == ~0)
       return;
 
+   if (!bview) {
+      if (device->bindless)
+         set->pool->bindless.map[set->heap_offsets[0] + heap_offset].texture_idx =
+            DXIL_SPIRV_NULL_DESCRIPTOR_INDEX;
+      return;
+   }
+
    if (device->bindless) {
       dzn_bindless_descriptor_set_write_buffer_view_desc(set->pool->bindless.map,
                                                          desc_type,
@@ -1634,6 +1650,18 @@ dzn_descriptor_set_write_buffer_desc(struct dzn_device *device,
    D3D12_DESCRIPTOR_HEAP_TYPE type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
    if (heap_offset == ~0)
       return;
+
+   /* nullDescriptor (bindless only): a null buffer's kind is its type. */
+   if (!bdesc->buffer) {
+      if (device->bindless) {
+         volatile struct dxil_spirv_bindless_entry *entry =
+            &set->pool->bindless.map[set->heap_offsets[0] + heap_offset];
+         entry->buffer_idx = desc_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ?
+            DXIL_SPIRV_NULL_CBV : DXIL_SPIRV_NULL_RAW_UAV;
+         entry->buffer_offset = 0;
+      }
+      return;
+   }
 
    if (device->bindless) {
       dzn_bindless_descriptor_set_write_buffer_desc(device,
@@ -2245,7 +2273,7 @@ dzn_descriptor_set_write(struct dzn_device *device,
          if (sampler)
             dzn_descriptor_set_ptr_write_sampler_desc(device, set, &ptr, sampler);
 
-         if (iview)
+         if (iview || device->bindless)
             dzn_descriptor_set_ptr_write_image_view_desc(device, pDescriptorWrite->descriptorType,
                                                          set, &ptr, cube_as_2darray, iview);
 
@@ -2262,7 +2290,7 @@ dzn_descriptor_set_write(struct dzn_device *device,
          const VkDescriptorImageInfo *pImageInfo = pDescriptorWrite->pImageInfo + d;
          VK_FROM_HANDLE(dzn_image_view, iview, pImageInfo->imageView);
 
-         if (iview)
+         if (iview || device->bindless)
             dzn_descriptor_set_ptr_write_image_view_desc(device, pDescriptorWrite->descriptorType,
                                                          set, &ptr, cube_as_2darray, iview);
 
@@ -2281,7 +2309,7 @@ dzn_descriptor_set_write(struct dzn_device *device,
             binfo->range, binfo->offset
          };
 
-         if (desc.buffer)
+         if (desc.buffer || device->bindless)
             dzn_descriptor_set_ptr_write_buffer_desc(device, pDescriptorWrite->descriptorType, set, &ptr, &desc);
 
          d++;
@@ -2314,7 +2342,7 @@ dzn_descriptor_set_write(struct dzn_device *device,
          assert(dzn_descriptor_set_ptr_get_vk_type(set->layout, &ptr) == pDescriptorWrite->descriptorType);
          VK_FROM_HANDLE(dzn_buffer_view, bview, pDescriptorWrite->pTexelBufferView[d]);
 
-         if (bview)
+         if (bview || device->bindless)
             dzn_descriptor_set_ptr_write_buffer_view_desc(device, pDescriptorWrite->descriptorType,
                                                           set, &ptr, bview);
 
@@ -2626,7 +2654,7 @@ dzn_UpdateDescriptorSetWithTemplate(VkDevice _device,
             if (sampler)
                dzn_descriptor_set_write_sampler_desc(device, set, entry->heap_offsets.sampler + d, sampler);
 
-            if (iview)
+            if (iview || device->bindless)
                dzn_descriptor_set_write_image_view_desc(device, entry->type, set,
                                                         entry->heap_offsets.cbv_srv_uav + d, ~0,
                                                         cube_as_2darray, iview);
@@ -2645,7 +2673,7 @@ dzn_UpdateDescriptorSetWithTemplate(VkDevice _device,
                entry->heap_offsets.extra_srv + d : ~0;
             VK_FROM_HANDLE(dzn_image_view, iview, info->imageView);
 
-            if (iview)
+            if (iview || device->bindless)
                dzn_descriptor_set_write_image_view_desc(device, entry->type, set,
                                                         heap_offset, alt_heap_offset,
                                                         cube_as_2darray, iview);
@@ -2667,7 +2695,7 @@ dzn_UpdateDescriptorSetWithTemplate(VkDevice _device,
                info->range, info->offset
             };
 
-            if (desc.buffer)
+            if (desc.buffer || device->bindless)
                dzn_descriptor_set_write_buffer_desc(device, entry->type, set, heap_offset,
                                                     alt_heap_offset, &desc);
          }
@@ -2702,7 +2730,7 @@ dzn_UpdateDescriptorSetWithTemplate(VkDevice _device,
                dzn_descriptor_type_depends_on_shader_usage(entry->type, device->bindless) ?
                entry->heap_offsets.extra_srv + d : ~0;
 
-            if (bview)
+            if (bview || device->bindless)
                dzn_descriptor_set_write_buffer_view_desc(device, entry->type, set, heap_offset, alt_heap_offset, bview);
          }
          break;

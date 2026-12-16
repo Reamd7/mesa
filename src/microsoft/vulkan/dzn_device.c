@@ -23,6 +23,8 @@
 
 #include "dzn_private.h"
 
+#include "dxil_spirv_nir.h"
+
 #include "vk_alloc.h"
 #include "vk_common_entrypoints.h"
 #include "vk_cmd_enqueue_entrypoints.h"
@@ -159,7 +161,9 @@ dzn_physical_device_get_extensions(struct dzn_physical_device *pdev)
       .EXT_external_memory_host              = pdev->dev13,
 #endif
       .EXT_host_query_reset                  = true,
+      .EXT_image_robustness                  = true,
       .EXT_private_data                      = true,
+      .EXT_robustness2                       = pdev->shader_model >= D3D_SHADER_MODEL_6_6,
       .EXT_scalar_block_layout               = true,
       .EXT_separate_stencil_usage            = true,
       .EXT_shader_demote_to_helper_invocation = true,
@@ -814,7 +818,12 @@ dzn_physical_device_get_features(const struct dzn_physical_device *pdev,
       .shaderOutputLayer                  = false,
       .subgroupBroadcastDynamicId         = true,
 
-      .robustImageAccess                  = false,
+      /* D3D12 answers an out-of-bounds typed load with zero, its format's
+       * missing components defaulted (alpha 1), and drops an out-of-bounds
+       * store: robustImageAccess2's values. */
+      .robustImageAccess                  = true,
+      .robustImageAccess2                 = true,
+      .nullDescriptor                     = pdev->shader_model >= D3D_SHADER_MODEL_6_6,
       .inlineUniformBlock                 = false,
       .descriptorBindingInlineUniformBlockUpdateAfterBind = false,
       .pipelineCreationCacheControl       = false,
@@ -2373,12 +2382,95 @@ dzn_device_check_hr(struct dzn_device *device, HRESULT hr)
       vk_device_set_lost(&device->vk, "D3D12 device removed");
 }
 
+/* nullDescriptor: the D3D12 null descriptors a bindless device keeps at the
+ * first slots of its CBV/SRV/UAV heap, in dxil_spirv_nir.h's order. */
+static void
+dzn_device_create_null_descriptors(struct dzn_device *device)
+{
+   struct dzn_descriptor_heap *heap =
+      &device->device_heaps[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV].heap;
+   static const D3D12_SRV_DIMENSION srv_dims[] = {
+      [DXIL_SPIRV_NULL_SRV_BUFFER] = D3D12_SRV_DIMENSION_BUFFER,
+      [DXIL_SPIRV_NULL_SRV_1D] = D3D12_SRV_DIMENSION_TEXTURE1D,
+      [DXIL_SPIRV_NULL_SRV_1D_ARRAY] = D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+      [DXIL_SPIRV_NULL_SRV_2D] = D3D12_SRV_DIMENSION_TEXTURE2D,
+      [DXIL_SPIRV_NULL_SRV_2D_ARRAY] = D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+      [DXIL_SPIRV_NULL_SRV_2D_MS] = D3D12_SRV_DIMENSION_TEXTURE2DMS,
+      [DXIL_SPIRV_NULL_SRV_2D_MS_ARRAY] = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY,
+      [DXIL_SPIRV_NULL_SRV_3D] = D3D12_SRV_DIMENSION_TEXTURE3D,
+      [DXIL_SPIRV_NULL_SRV_CUBE] = D3D12_SRV_DIMENSION_TEXTURECUBE,
+      [DXIL_SPIRV_NULL_SRV_CUBE_ARRAY] = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+   };
+   static const D3D12_UAV_DIMENSION uav_dims[] = {
+      [DXIL_SPIRV_NULL_UAV_BUFFER - DXIL_SPIRV_NULL_UAV_BUFFER] = D3D12_UAV_DIMENSION_BUFFER,
+      [DXIL_SPIRV_NULL_UAV_1D - DXIL_SPIRV_NULL_UAV_BUFFER] = D3D12_UAV_DIMENSION_TEXTURE1D,
+      [DXIL_SPIRV_NULL_UAV_1D_ARRAY - DXIL_SPIRV_NULL_UAV_BUFFER] = D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+      [DXIL_SPIRV_NULL_UAV_2D - DXIL_SPIRV_NULL_UAV_BUFFER] = D3D12_UAV_DIMENSION_TEXTURE2D,
+      [DXIL_SPIRV_NULL_UAV_2D_ARRAY - DXIL_SPIRV_NULL_UAV_BUFFER] = D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+      [DXIL_SPIRV_NULL_UAV_3D - DXIL_SPIRV_NULL_UAV_BUFFER] = D3D12_UAV_DIMENSION_TEXTURE3D,
+   };
+
+   for (uint32_t i = 0; i < DXIL_SPIRV_NULL_DESCRIPTOR_COUNT; i++) {
+      ASSERTED int slot =
+         dzn_device_descriptor_heap_alloc_slot(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+      assert(slot == (int)i);
+      D3D12_CPU_DESCRIPTOR_HANDLE handle = dzn_descriptor_heap_get_cpu_handle(heap, i);
+
+      if (i <= DXIL_SPIRV_NULL_SRV_CUBE_ARRAY) {
+         D3D12_SHADER_RESOURCE_VIEW_DESC desc = {
+            .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+            .ViewDimension = srv_dims[i],
+            .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+         };
+         switch (desc.ViewDimension) {
+         case D3D12_SRV_DIMENSION_TEXTURE1D: desc.Texture1D.MipLevels = 1; break;
+         case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:
+            desc.Texture1DArray.MipLevels = 1; desc.Texture1DArray.ArraySize = 1; break;
+         case D3D12_SRV_DIMENSION_TEXTURE2D: desc.Texture2D.MipLevels = 1; break;
+         case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
+            desc.Texture2DArray.MipLevels = 1; desc.Texture2DArray.ArraySize = 1; break;
+         case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY: desc.Texture2DMSArray.ArraySize = 1; break;
+         case D3D12_SRV_DIMENSION_TEXTURE3D: desc.Texture3D.MipLevels = 1; break;
+         case D3D12_SRV_DIMENSION_TEXTURECUBE: desc.TextureCube.MipLevels = 1; break;
+         case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY:
+            desc.TextureCubeArray.MipLevels = 1; desc.TextureCubeArray.NumCubes = 1; break;
+         default: break;
+         }
+         ID3D12Device1_CreateShaderResourceView(device->dev, NULL, &desc, handle);
+      } else if (i <= DXIL_SPIRV_NULL_UAV_3D) {
+         D3D12_UNORDERED_ACCESS_VIEW_DESC desc = {
+            .Format = DXGI_FORMAT_R32_UINT,
+            .ViewDimension = uav_dims[i - DXIL_SPIRV_NULL_UAV_BUFFER],
+         };
+         switch (desc.ViewDimension) {
+         case D3D12_UAV_DIMENSION_TEXTURE1DARRAY: desc.Texture1DArray.ArraySize = 1; break;
+         case D3D12_UAV_DIMENSION_TEXTURE2DARRAY: desc.Texture2DArray.ArraySize = 1; break;
+         case D3D12_UAV_DIMENSION_TEXTURE3D: desc.Texture3D.WSize = 1; break;
+         default: break;
+         }
+         ID3D12Device1_CreateUnorderedAccessView(device->dev, NULL, NULL, &desc, handle);
+      } else if (i == DXIL_SPIRV_NULL_CBV) {
+         D3D12_CONSTANT_BUFFER_VIEW_DESC desc = { 0 };
+         ID3D12Device1_CreateConstantBufferView(device->dev, &desc, handle);
+      } else {
+         assert(i == DXIL_SPIRV_NULL_RAW_UAV);
+         D3D12_UNORDERED_ACCESS_VIEW_DESC desc = {
+            .Format = DXGI_FORMAT_R32_TYPELESS,
+            .ViewDimension = D3D12_UAV_DIMENSION_BUFFER,
+            .Buffer = { .Flags = D3D12_BUFFER_UAV_FLAG_RAW },
+         };
+         ID3D12Device1_CreateUnorderedAccessView(device->dev, NULL, NULL, &desc, handle);
+      }
+   }
+}
+
 static bool
 dzn_device_needs_bindless(const struct vk_device *vk)
 {
    const struct vk_features *f = &vk->enabled_features;
 
    return f->descriptorIndexing ||
+          f->nullDescriptor ||
           f->shaderUniformBufferArrayNonUniformIndexing ||
           f->shaderSampledImageArrayNonUniformIndexing ||
           f->shaderStorageBufferArrayNonUniformIndexing ||
@@ -2588,6 +2680,7 @@ dzn_device_create(struct dzn_physical_device *pdev,
          device->device_heaps[type].slot_freelist = UTIL_DYNARRAY_INIT;
          device->device_heaps[type].next_alloc_slot = 0;
       }
+      dzn_device_create_null_descriptors(device);
    }
 
    assert(queue_count == qindex);

@@ -54,9 +54,46 @@ struct dxil_spirv_binding_remapping {
    uint32_t binding;
    bool is_sampler;
 };
+/* VK_EXT_robustness2's nullDescriptor in bindless mode. A null image or texel
+ * buffer view is written to its bindless entry as DXIL_SPIRV_NULL_DESCRIPTOR_INDEX,
+ * and each access the bindless lowering emits replaces that index by the slot
+ * of the D3D12 null descriptor of its own kind (SRV or UAV, and dimension),
+ * which the device keeps at the first slots of its CBV/SRV/UAV heap, in this
+ * order. A null uniform or storage buffer is written as the null CBV or raw UAV
+ * directly: its kind is known when it is written. Reads of a null descriptor
+ * return zero, writes and atomics are dropped, and size queries return zero.
+ */
+#define DXIL_SPIRV_NULL_DESCRIPTOR_INDEX 0xffffffffu
+
+enum dxil_spirv_null_descriptor {
+   DXIL_SPIRV_NULL_SRV_BUFFER,
+   DXIL_SPIRV_NULL_SRV_1D,
+   DXIL_SPIRV_NULL_SRV_1D_ARRAY,
+   DXIL_SPIRV_NULL_SRV_2D,
+   DXIL_SPIRV_NULL_SRV_2D_ARRAY,
+   DXIL_SPIRV_NULL_SRV_2D_MS,
+   DXIL_SPIRV_NULL_SRV_2D_MS_ARRAY,
+   DXIL_SPIRV_NULL_SRV_3D,
+   DXIL_SPIRV_NULL_SRV_CUBE,
+   DXIL_SPIRV_NULL_SRV_CUBE_ARRAY,
+   DXIL_SPIRV_NULL_UAV_BUFFER,
+   DXIL_SPIRV_NULL_UAV_1D,
+   DXIL_SPIRV_NULL_UAV_1D_ARRAY,
+   DXIL_SPIRV_NULL_UAV_2D,
+   DXIL_SPIRV_NULL_UAV_2D_ARRAY,
+   DXIL_SPIRV_NULL_UAV_3D,
+   DXIL_SPIRV_NULL_CBV,
+   DXIL_SPIRV_NULL_RAW_UAV,
+   DXIL_SPIRV_NULL_DESCRIPTOR_COUNT,
+};
+
 struct dxil_spirv_nir_lower_bindless_options {
    uint32_t num_descriptor_sets;
    uint32_t dynamic_buffer_binding;
+   /* Replace DXIL_SPIRV_NULL_DESCRIPTOR_INDEX in image and texture accesses by
+    * the slot of the null descriptor of their kind (enum
+    * dxil_spirv_null_descriptor). */
+   bool null_descriptors;
    void(*remap_binding)(struct dxil_spirv_binding_remapping *inout, void *context);
    void *callback_context;
 };
