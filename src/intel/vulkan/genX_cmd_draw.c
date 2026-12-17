@@ -2004,7 +2004,6 @@ emit_indirect_draws(struct anv_cmd_buffer *cmd_buffer,
       &gfx->shaders[MESA_SHADER_VERTEX]->bin->info;
 #endif
 
-#if GFX_VER >= 20
    if (cmd_buffer->state.mi_indirect_data_needs_cs_stall) {
       anv_add_pending_pipe_bits(cmd_buffer,
                                 VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
@@ -2012,7 +2011,6 @@ emit_indirect_draws(struct anv_cmd_buffer *cmd_buffer,
                                 ANV_PIPE_CS_STALL_BIT,
                                 "MI commands load indirect data");
    }
-#endif
 
    cmd_buffer_flush_gfx(cmd_buffer);
 
@@ -2134,7 +2132,8 @@ cmd_buffer_set_indirect_stride(struct anv_cmd_buffer *cmd_buffer,
    if (gfx_state->indirect_data_stride != stride) {
       gfx_state->indirect_data_stride = aligned ? 0 : stride;
       gfx_state->indirect_data_stride_set = !aligned;
-      gfx_state->dirty |= ANV_CMD_DIRTY_INDIRECT_DATA_STRIDE;
+      anv_cmd_buffer_dirty_gfx(cmd_buffer, ANV_CMD_DIRTY_INDIRECT_DATA_STRIDE,
+                               "indirect data stride");
    }
 #endif
 
@@ -2529,12 +2528,14 @@ void genX(CmdBeginTransformFeedback2EXT)(
     *    process or otherwise pending at the point that the MI_LOAD/STORE
     *    commands are processed. This will likely require a pipeline flush."
     */
-   anv_add_pending_pipe_bits(cmd_buffer,
-                             VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT,
-                             VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
-                             ANV_PIPE_CS_STALL_BIT,
-                             "begin transform feedback");
-   genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
+   if (cmd_buffer->state.xfb_read_needs_cs_stall) {
+      anv_add_pending_pipe_bits(cmd_buffer,
+                                VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT,
+                                VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                                ANV_PIPE_CS_STALL_BIT,
+                                "MI commands load XFB counters");
+      genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
+   }
 
    struct mi_builder b;
    mi_builder_init(&b, cmd_buffer->device->info, &cmd_buffer->batch);
@@ -2559,7 +2560,7 @@ void genX(CmdBeginTransformFeedback2EXT)(
    }
 
    cmd_buffer->state.gfx.xfb_enabled = true;
-   cmd_buffer->state.gfx.dirty |= ANV_CMD_DIRTY_XFB_ENABLE;
+   anv_cmd_buffer_dirty_gfx(cmd_buffer, ANV_CMD_DIRTY_XFB_ENABLE, "begin xfb");
 }
 
 void genX(CmdEndTransformFeedback2EXT)(
@@ -2613,7 +2614,7 @@ end_xfb:
    trace_intel_end_xfb(&cmd_buffer->trace);
 
    cmd_buffer->state.gfx.xfb_enabled = false;
-   cmd_buffer->state.gfx.dirty |= ANV_CMD_DIRTY_XFB_ENABLE;
+   anv_cmd_buffer_dirty_gfx(cmd_buffer, ANV_CMD_DIRTY_XFB_ENABLE, "xfb end");
 }
 
 #if GFX_VERx10 >= 125

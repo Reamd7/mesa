@@ -744,6 +744,27 @@ radv_get_surface_flags(struct radv_device *device, struct radv_image *image, uns
    return flags;
 }
 
+static enum radeon_tiling_opt_mode
+radv_get_tiling_opt_mode(const struct radv_image *image)
+{
+   enum radeon_tiling_opt_mode mode;
+
+   switch (image->vk.tiling_control) {
+   case VK_IMAGE_TILING_CONTROL_MIN_SIZE_EXT:
+      mode = RADEON_TILING_OPT_MODE_MIN_SPACE;
+      break;
+   case VK_IMAGE_TILING_CONTROL_MAX_PERFORMANCE_EXT:
+      mode = RADEON_TILING_OPT_MODE_MAX_PERF;
+      break;
+   case VK_IMAGE_TILING_CONTROL_DEFAULT_EXT:
+   default:
+      mode = RADEON_TILING_OPT_MODE_DEFAULT;
+      break;
+   }
+
+   return mode;
+}
+
 void
 radv_compose_swizzle(const struct util_format_description *desc, const VkComponentMapping *mapping,
                      enum pipe_swizzle swizzle[4])
@@ -1101,7 +1122,8 @@ radv_get_ac_surf_info(struct radv_device *device, const struct radv_image *image
 }
 
 static void
-radv_surface_init(struct radv_physical_device *pdev, const struct ac_surf_info *surf_info, struct radeon_surf *surf)
+radv_surface_init(struct radv_physical_device *pdev, const struct ac_surf_info *surf_info,
+                  enum radeon_tiling_opt_mode tiling_opt_mode, struct radeon_surf *surf)
 {
    uint32_t type = RADEON_SURF_GET(surf->flags, TYPE);
    uint32_t mode = RADEON_SURF_GET(surf->flags, MODE);
@@ -1118,6 +1140,7 @@ radv_surface_init(struct radv_physical_device *pdev, const struct ac_surf_info *
    config.bpe = surf->bpe;
    config.surf_flags = surf->flags;
    config.modifier = surf->modifier;
+   config.tiling_opt_mode = tiling_opt_mode;
 
    if (pdev->info.gfx_level >= GFX9) {
       config.gfx9.swizzle_mode = surf->u.gfx9.swizzle_mode;
@@ -1277,7 +1300,7 @@ radv_image_create_layout(struct radv_device *device, struct radv_image_create_in
          image->planes[plane].surface.u.gfx9.swizzle_mode = image->planes[0].surface.u.gfx9.swizzle_mode;
       }
 
-      radv_surface_init(pdev, &info, &image->planes[plane].surface);
+      radv_surface_init(pdev, &info, radv_get_tiling_opt_mode(image), &image->planes[plane].surface);
 
       if (plane == 0) {
          if (!radv_use_dcc_for_image_late(device, image))
@@ -1777,20 +1800,12 @@ radv_image_queue_family_mask(const struct radv_image *image, enum radv_queue_fam
 }
 
 bool
-radv_image_is_renderable(const struct radv_physical_device *pdev, const struct radv_image *image)
+radv_image_is_renderable(const struct radv_image *image)
 {
    if (vk_format_is_96bit(image->vk.format))
       return false;
 
    if (image->planes[0].surface.flags & RADEON_SURF_NO_RENDER_TARGET)
-      return false;
-
-   /* TODO: investigate Fiji.
-    * GFX copy/clear on sparse images sometimes causes page faults on Fiji.
-    * Note that this issue is not documented or acknowledged by AMD.
-    * Prefer the compute shader code path until this is better investigated.
-    */
-   if (pdev->info.family == CHIP_FIJI && (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT))
       return false;
 
    return true;
@@ -1799,6 +1814,7 @@ radv_image_is_renderable(const struct radv_physical_device *pdev, const struct r
 static VkResult
 radv_image_create_sparse_bo(struct radv_device *device, const VkImageCreateInfo *pCreateInfo, struct radv_image *image)
 {
+   const struct radv_physical_device *pdev = radv_device_physical(device);
    enum radeon_bo_flag flags = RADEON_FLAG_VIRTUAL;
    uint64_t replay_address = 0;
    VkResult result;
@@ -1820,6 +1836,10 @@ radv_image_create_sparse_bo(struct radv_device *device, const VkImageCreateInfo 
       if (opaque_info && opaque_info->pData)
          replay_address = *((const uint64_t *)opaque_info->pData->address);
    }
+
+   if ((image->vk.create_flags & VK_IMAGE_CREATE_2_SPARSE_RESIDENCY_BIT_KHR) &&
+       pdev->info.has_sparse_render_vmfault_bug)
+      flags |= RADEON_FLAG_EMULATE_SPARSE_RESIDENCY_WRITE;
 
    result = radv_bo_create(device, &image->vk.base, image->size, image->alignment, 0, flags, RADV_BO_PRIORITY_VIRTUAL,
                            replay_address, true, &image->bindings[0].bo);
