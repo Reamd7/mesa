@@ -1247,7 +1247,12 @@ dzn_physical_device_create(struct vk_instance *instance,
    char cache_id[VK_UUID_SIZE * 4 + 1];
    mesa_bytes_to_hex(cache_id, pdev->pipeline_cache_uuid, VK_UUID_SIZE);
    mesa_bytes_to_hex(cache_id + VK_UUID_SIZE * 2, pdev->device_uuid, VK_UUID_SIZE);
-   pdev->pso_cache = disk_cache_create("dzn", cache_id, 0);
+   /* NVIDIA's D3D12 driver under WSL 2 (libnvwgf2umx.so) aborts in ID3D12PipelineState::GetCachedBlob with a
+    * double free on the first pipeline it is asked for, so the cache is off there unless DZN_PSO_CACHE=1 asks for
+    * it; DZN_PSO_CACHE=0 turns it off on any GPU.
+    */
+   bool pso_cache = debug_get_bool_option("DZN_PSO_CACHE", pdev->desc.vendor_id != 0x10de);
+   pdev->pso_cache = pso_cache ? disk_cache_create("dzn", cache_id, 0) : NULL;
 
    if (dzn_instance->debug_flags & DZN_DEBUG_MULTIVIEW)
       pdev->options3.ViewInstancingTier = D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED;
