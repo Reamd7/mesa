@@ -63,7 +63,7 @@
 
 #define DZN_API_VERSION VK_MAKE_VERSION(1, 2, VK_HEADER_VERSION)
 
-#define MAX_TIER2_MEMORY_TYPES 4
+#define MAX_TIER2_MEMORY_TYPES 5
 
 const VkExternalMemoryHandleTypeFlags opaque_external_flag =
 #ifdef _WIN32
@@ -126,6 +126,7 @@ dzn_physical_device_get_extensions(struct dzn_physical_device *pdev)
       .KHR_external_memory_fd                = true,
       .KHR_external_semaphore_fd             = true,
 #endif
+      .KHR_format_feature_flags2             = true,
       .KHR_image_format_list                 = true,
       .KHR_imageless_framebuffer             = true,
       .KHR_get_memory_requirements2          = true,
@@ -603,6 +604,16 @@ dzn_physical_device_init_memory(struct dzn_physical_device *pdev)
          .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
          .heapIndex = mem->memoryHeapCount - 1,
       };
+
+      /* VRAM the CPU can map (resizable BAR), as D3D12's GPU upload heaps: a superset of the type above, so after it. */
+      if (pdev->options16.GPUUploadHeapSupported) {
+         mem->memoryTypes[mem->memoryTypeCount++] = (VkMemoryType){
+            .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            .heapIndex = mem->memoryHeapCount - 1,
+         };
+      }
    }
 
    assert(mem->memoryTypeCount <= MAX_TIER2_MEMORY_TYPES);
@@ -1237,7 +1248,12 @@ dzn_physical_device_create(struct vk_instance *instance,
    char cache_id[VK_UUID_SIZE * 4 + 1];
    mesa_bytes_to_hex(cache_id, pdev->pipeline_cache_uuid, VK_UUID_SIZE);
    mesa_bytes_to_hex(cache_id + VK_UUID_SIZE * 2, pdev->device_uuid, VK_UUID_SIZE);
-   pdev->pso_cache = disk_cache_create("dzn", cache_id, 0);
+   /* NVIDIA's D3D12 driver under WSL 2 (libnvwgf2umx.so) aborts in ID3D12PipelineState::GetCachedBlob with a
+    * double free on the first pipeline it is asked for, so the cache is off there unless DZN_PSO_CACHE=1 asks for
+    * it; DZN_PSO_CACHE=0 turns it off on any GPU.
+    */
+   bool pso_cache = debug_get_bool_option("DZN_PSO_CACHE", pdev->desc.vendor_id != 0x10de);
+   pdev->pso_cache = pso_cache ? disk_cache_create("dzn", cache_id, 0) : NULL;
 
    if (dzn_instance->debug_flags & DZN_DEBUG_MULTIVIEW)
       pdev->options3.ViewInstancingTier = D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED;
@@ -1382,18 +1398,10 @@ dzn_physical_device_get_format_support(struct dzn_physical_device *pdev,
 }
 
 static void
-dzn_physical_device_get_format_properties(struct dzn_physical_device *pdev,
-                                          VkFormat format,
-                                          VkFormatProperties2 *properties)
+dzn_physical_device_get_legacy_format_properties(VkFormat format,
+                                                 D3D12_FEATURE_DATA_FORMAT_SUPPORT dfmt_info,
+                                                 VkFormatProperties *base_props)
 {
-   D3D12_FEATURE_DATA_FORMAT_SUPPORT dfmt_info =
-      dzn_physical_device_get_format_support(pdev, format, 0);
-   VkFormatProperties *base_props = &properties->formatProperties;
-
-   vk_foreach_struct(sType, ext, properties->pNext) {
-      vk_debug_ignored_stype(sType);
-   }
-
    if (dfmt_info.Format == DXGI_FORMAT_UNKNOWN) {
       if (dzn_graphics_pipeline_patch_vi_format(format) != format)
          *base_props = (VkFormatProperties){
@@ -1494,6 +1502,66 @@ dzn_physical_device_get_format_properties(struct dzn_physical_device *pdev,
    /* depth/stencil format shouldn't advertise buffer features */
    if (vk_format_is_depth_or_stencil(format))
       base_props->bufferFeatures = 0;
+}
+
+/* VK_KHR_format_feature_flags2: the VkFormatProperties bits, and the bits only
+ * VkFormatProperties3 states. DXIL declares no format on a typed UAV: the
+ * view's DXGI format decides, so a storage image is read or written without a
+ * format exactly where Direct3D 12 does typed UAV loads or stores of that
+ * format. Without these bits, Vulkan restricts shaderStorageImage{Read,Write}
+ * WithoutFormat to the formats of its "Formats Without Shader Storage Format"
+ * list, which lacks B8G8R8A8_UNORM (the UNORM view a shader stores an sRGB
+ * image through).
+ */
+static void
+dzn_physical_device_get_format_properties(struct dzn_physical_device *pdev,
+                                          VkFormat format,
+                                          VkFormatProperties2 *properties)
+{
+   D3D12_FEATURE_DATA_FORMAT_SUPPORT dfmt_info =
+      dzn_physical_device_get_format_support(pdev, format, 0);
+   VkFormatProperties *base_props = &properties->formatProperties;
+   VkFormatProperties3 *props3 = NULL;
+
+   vk_foreach_struct(sType, ext, properties->pNext) {
+      switch (sType) {
+      case VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3:
+         props3 = (VkFormatProperties3 *)ext;
+         break;
+      default:
+         vk_debug_ignored_stype(sType);
+         break;
+      }
+   }
+
+   dzn_physical_device_get_legacy_format_properties(format, dfmt_info, base_props);
+   if (!props3)
+      return;
+
+   VkFormatFeatureFlags2 linear = base_props->linearTilingFeatures;
+   VkFormatFeatureFlags2 optimal = base_props->optimalTilingFeatures;
+   VkFormatFeatureFlags2 buffer = base_props->bufferFeatures;
+   if (dfmt_info.Format != DXGI_FORMAT_UNKNOWN) {
+      if (optimal & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT) {
+         if (dfmt_info.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD)
+            optimal |= VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;
+         if (dfmt_info.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)
+            optimal |= VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+      }
+      if (buffer & VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT) {
+         if (dfmt_info.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD)
+            buffer |= VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;
+         if (dfmt_info.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)
+            buffer |= VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+      }
+      if (vk_format_has_depth(format) &&
+          (optimal & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT) &&
+          (dfmt_info.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE_COMPARISON))
+         optimal |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT;
+   }
+   props3->linearTilingFeatures = linear;
+   props3->optimalTilingFeatures = optimal;
+   props3->bufferFeatures = buffer;
 }
 
 static VkResult
@@ -2853,6 +2921,13 @@ static D3D12_HEAP_PROPERTIES
 deduce_heap_properties_from_memory(struct dzn_physical_device *pdevice,
                                    const VkMemoryType *mem_type)
 {
+   /* Device-local and host-visible on a discrete GPU: only a GPU upload heap is both (a custom heap in L1 cannot be
+    * CPU-visible). dzn_physical_device_init_memory offers that type only where GPUUploadHeapSupported. */
+   if (!pdevice->architecture.UMA &&
+       (mem_type->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+       (mem_type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+      return (D3D12_HEAP_PROPERTIES) { .Type = D3D12_HEAP_TYPE_GPU_UPLOAD };
+
    D3D12_HEAP_PROPERTIES properties = { .Type = D3D12_HEAP_TYPE_CUSTOM };
    properties.MemoryPoolPreference =
       ((mem_type->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&

@@ -728,8 +728,23 @@ dzn_image_layout_to_state(const struct dzn_image *image,
    case VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT:
       return D3D12_RESOURCE_STATE_COMMON;
 
+   /* Vulkan 1.3's generic layouts (synchronization2), which a client may use
+    * for any aspect. */
+   case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+      return (aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) ?
+             (D3D12_RESOURCE_STATE_DEPTH_READ | shaders_access) : shaders_access;
+
+   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+      if (aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+         return D3D12_RESOURCE_STATE_DEPTH_WRITE;
+      return type == D3D12_COMMAND_LIST_TYPE_DIRECT ?
+         D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_COMMON;
+
    default:
-      UNREACHABLE("not implemented");
+      /* Was UNREACHABLE: undefined behaviour in a release build for a layout
+       * this switch does not know. COMMON is what GENERAL gets. */
+      mesa_logw_once("dzn: image layout %d has no D3D12 state here: COMMON", (int)layout);
+      return D3D12_RESOURCE_STATE_COMMON;
    }
 }
 
