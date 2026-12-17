@@ -63,7 +63,7 @@
 
 #define DZN_API_VERSION VK_MAKE_VERSION(1, 2, VK_HEADER_VERSION)
 
-#define MAX_TIER2_MEMORY_TYPES 4
+#define MAX_TIER2_MEMORY_TYPES 5
 
 const VkExternalMemoryHandleTypeFlags opaque_external_flag =
 #ifdef _WIN32
@@ -603,6 +603,16 @@ dzn_physical_device_init_memory(struct dzn_physical_device *pdev)
          .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
          .heapIndex = mem->memoryHeapCount - 1,
       };
+
+      /* VRAM the CPU can map (resizable BAR), as D3D12's GPU upload heaps: a superset of the type above, so after it. */
+      if (pdev->options16.GPUUploadHeapSupported) {
+         mem->memoryTypes[mem->memoryTypeCount++] = (VkMemoryType){
+            .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            .heapIndex = mem->memoryHeapCount - 1,
+         };
+      }
    }
 
    assert(mem->memoryTypeCount <= MAX_TIER2_MEMORY_TYPES);
@@ -2853,6 +2863,13 @@ static D3D12_HEAP_PROPERTIES
 deduce_heap_properties_from_memory(struct dzn_physical_device *pdevice,
                                    const VkMemoryType *mem_type)
 {
+   /* Device-local and host-visible on a discrete GPU: only a GPU upload heap is both (a custom heap in L1 cannot be
+    * CPU-visible). dzn_physical_device_init_memory offers that type only where GPUUploadHeapSupported. */
+   if (!pdevice->architecture.UMA &&
+       (mem_type->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+       (mem_type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+      return (D3D12_HEAP_PROPERTIES) { .Type = D3D12_HEAP_TYPE_GPU_UPLOAD };
+
    D3D12_HEAP_PROPERTIES properties = { .Type = D3D12_HEAP_TYPE_CUSTOM };
    properties.MemoryPoolPreference =
       ((mem_type->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
